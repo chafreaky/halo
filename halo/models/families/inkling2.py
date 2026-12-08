@@ -17,7 +17,7 @@ from halo.kernels.softcapped_swiglu import SUPPORTED_DTYPES as SWIGLU_DTYPES
 from halo.kernels.softcapped_swiglu import SoftcappedSwiGLU, warm_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.introspection.config_access import model_type_matches
+from halo.models.introspection.config_access import model_type_matches, text_config
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
@@ -109,6 +109,45 @@ def _warm_expert_activation(model: nn.Module) -> None:
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+
+
+def _unweighted_rms_norm_forward(upstream):
+    @functools.wraps(upstream)
+    def forward(self, hidden_states):
+        if (
+            type(hidden_states) is torch.Tensor
+            and hidden_states.is_cuda
+            and hidden_states.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and hidden_states.dim() > 0
+            and hidden_states.numel()
+        ):
+            return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight=None, eps=self.eps)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _warm_unweighted_rms_norm(model: nn.Module) -> None:
+    """Load torch's CUDA forward and backward on the devices, widths and dtypes used by the residuals and values."""
+    layouts = set()
+    norm_classes = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
+    for parent in model.modules():
+        norm = getattr(parent, "norm", None)
+        if type(norm) not in norm_classes:
+            continue
+        parameter = next(parent.parameters(), None)
+        if parameter is None or not parameter.is_cuda:
+            continue
+        if hasattr(parent, "head_dim"):
+            width, dtype = parent.head_dim, parent.linear.weight.dtype
+        else:
+            width, dtype = text_config(model.config).hidden_size, torch.float32
+        if dtype in (torch.float32, torch.bfloat16, torch.float16):
+            layouts.add((parameter.device, dtype, width, norm.eps))
+    for device, dtype, width, eps in layouts:
+        x = torch.zeros(4, width, device=device, dtype=dtype, requires_grad=True)
+        y = F.rms_norm(x, (width,), weight=None, eps=eps)
+        torch.autograd.grad(y, x, grad_outputs=torch.ones_like(y))
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -391,6 +430,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     activation = cls("SoftcappedSwiGLU")
     verify_upstream_parameters(activation.forward, ("self", "gate", "up"), "_expert_activation_forward")
     patch_layer_forward(activation, _expert_activation_forward(activation.forward))
+    unweighted_norm = cls("UnweightedRMSNorm")
+    verify_upstream_parameters(unweighted_norm.forward, ("self", "hidden_states"), "_unweighted_rms_norm_forward")
+    patch_layer_forward(unweighted_norm, _unweighted_rms_norm_forward(unweighted_norm.forward))
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -409,6 +451,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_expert_activation)
+    register_kernel_warmup(_warm_unweighted_rms_norm)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
