@@ -204,8 +204,9 @@ def _inkling2_message_gate_mix_bwd_kernel(
     grad = tl.load(grad_ptr + grad_offsets, mask, other=0.0)
     tl.store(dhidden_ptr + offsets, grad * (1.0 - forget), mask)
     tl.store(dmessage_ptr + offsets, grad * gain, mask)
-    tl.store(dforget_ptr + offsets, grad * (-hidden_value) * (1.0 - forget * forget), mask)
-    tl.store(dgain_ptr + offsets, grad * message_value * (1.0 - gain * gain), mask)
+    # CUDA tanh_backward rounds 1 - y*y once. Keep the surrounding multiply unfused.
+    tl.store(dforget_ptr + offsets, grad * (-hidden_value) * libdevice.fma(-forget, forget, 1.0), mask)
+    tl.store(dgain_ptr + offsets, grad * message_value * libdevice.fma(-gain, gain, 1.0), mask)
 
 
 def _message_gate_layout(value: torch.Tensor) -> tuple[int, int, int] | None:
@@ -258,28 +259,17 @@ class _Inkling2MessageGateMix(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         hidden, message, forget_logits, gain_logits = ctx.saved_tensors
-        if torch.is_grad_enabled():
-            # Keep higher-order differentiation on regular autograd operations.
-            forget = torch.tanh(forget_logits)
-            gain = torch.tanh(gain_logits)
-            return (
-                grad_out * (1.0 - forget),
-                grad_out * gain,
-                grad_out * (-hidden) * (1.0 - forget.square()),
-                grad_out * message * (1.0 - gain.square()),
-            )
-
         values = (hidden, message, forget_logits, gain_logits)
         layouts = tuple(_message_gate_layout(value) for value in values)
         grad_layout = _message_gate_layout(grad_out)
-        if any(layout is None for layout in layouts) or grad_layout is None:
+        if torch.is_grad_enabled() or grad_layout is None or any(layout is None for layout in layouts):
             forget = torch.tanh(forget_logits)
             gain = torch.tanh(gain_logits)
             return (
                 grad_out * (1.0 - forget),
                 grad_out * gain,
-                grad_out * (-hidden) * (1.0 - forget.square()),
-                grad_out * message * (1.0 - gain.square()),
+                torch.ops.aten.tanh_backward(grad_out * (-hidden), forget),
+                torch.ops.aten.tanh_backward(grad_out * message, gain),
             )
 
         rows_per_batch = hidden.shape[-2] if hidden.ndim == 3 else hidden.shape[0] if hidden.ndim == 2 else 1

@@ -82,10 +82,9 @@ def _compare_unbound_layout(batch: int) -> None:
     )
     expected_inputs = (expected_hidden, expected_messages, *expected_forget, *expected_gain)
     expected_grads = torch.autograd.grad(expected_outputs, expected_inputs, cotangents)
-    for actual, expected in zip(outputs, expected_outputs, strict=True):
-        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
-    for actual, expected in zip(actual_grads, expected_grads, strict=True):
-        torch.testing.assert_close(actual, expected, rtol=3e-6, atol=3e-6)
+    for actual, expected in zip((*outputs, *actual_grads), (*expected_outputs, *expected_grads), strict=True):
+        torch.testing.assert_close(actual.view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)
+
 
 def _profile_one_pair() -> Counter[str]:
     shape = (1, 2048, HIDDEN)
