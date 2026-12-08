@@ -83,7 +83,15 @@ def _check_all_bf16_patterns(fused) -> None:
     expected = _scored(_eager, attention, logits, probe)
     actual = _scored(fused, attention, logits, probe)
     for actual_tensor, expected_tensor in zip((actual[0], *actual[1]), (expected[0], *expected[1]), strict=True):
-        assert torch.equal(actual_tensor.view(torch.int16), expected_tensor.view(torch.int16))
+        actual_bits = actual_tensor.view(torch.int16).flatten()
+        expected_bits = expected_tensor.view(torch.int16).flatten()
+        mismatches = (actual_bits != expected_bits).nonzero().flatten()
+        if mismatches.numel():
+            sample = mismatches[:8]
+            raise AssertionError(
+                f"{mismatches.numel()} encodings differ, input examples={sample.tolist()}, "
+                f"actual={actual_bits[sample].tolist()}, expected={expected_bits[sample].tolist()}"
+            )
 
 
 def main() -> None:
@@ -108,9 +116,8 @@ def main() -> None:
         probe = torch.randn_like(attention)
         expected = _scored(_eager, attention, logits, probe)
         actual = _scored(fused, attention, logits, probe)
-        torch.testing.assert_close(actual[0], expected[0], rtol=0.0, atol=0.0078125)
-        for got, want in zip(actual[1], expected[1], strict=True):
-            torch.testing.assert_close(got, want, rtol=1e-2, atol=0.015625)
+        for got, want in zip((actual[0], *actual[1]), (expected[0], *expected[1]), strict=True):
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), shape
         print(
             f"shape={batch}x{tokens}x{_HIDDEN} "
             f"eager/fused forward={_milliseconds(_eager, attention, logits, probe, backward=False):.3f}/"
