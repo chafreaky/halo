@@ -104,14 +104,18 @@ def _pack_e2m1x2_ptx(ve, vo):
 
 
 @triton.jit
-def _decode_e2m1_nibble(code):
-    m = code & 7
-    mag = tl.where(
-        m < 4,
-        m.to(tl.float32) * 0.5,
-        tl.where(m == 4, 2.0, tl.where(m == 5, 3.0, tl.where(m == 6, 4.0, 6.0))),
+def _unpack_e2m1x2_ptx(packed):
+    f16x2 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 b0; .reg .b8 b1; .reg .b8 b2; .reg .b8 b3; mov.b32 {b0, b1, b2, b3}, $1; cvt.rn.f16x2.e2m1x2 $0, b0; }",
+        constraints="=r,r",
+        args=[packed.to(tl.uint32)],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
     )
-    return tl.where((code & 8) != 0, -mag, mag)
+    lo = (f16x2 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    hi = (f16x2 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    return lo, hi
 
 
 @triton.jit
@@ -157,11 +161,12 @@ def _unpermute_bwd_quant_mxfp4_kernel(
         tl.store(dexp_s_ptr + row * h_groups + offs_b, exp_i.to(tl.uint8), mask=b_mask)
 
         if WEIGHT_GRAD:
-            ep = tl.load(exp_q_ptr + row * (H // 2) + out_k, mask=b_mask[:, None], other=0).to(tl.int32)
+            ep = tl.load(exp_q_ptr + row * (H // 2) + out_k, mask=b_mask[:, None], other=0)
             es_i = tl.load(exp_s_ptr + row * h_groups + offs_b, mask=b_mask, other=0).to(tl.int32)
             es = (es_i << 23).to(tl.float32, bitcast=True)
-            ye = _decode_e2m1_nibble(ep & 15) * es[:, None]
-            yo = _decode_e2m1_nibble((ep >> 4) & 15) * es[:, None]
+            ye_u, yo_u = _unpack_e2m1x2_ptx(ep)
+            ye = ye_u * es[:, None]
+            yo = yo_u * es[:, None]
             dot_acc += tl.sum(tl.where(b_mask[:, None], ge_raw * ye + go_raw * yo, 0.0))
 
     if WEIGHT_GRAD:
@@ -326,15 +331,17 @@ def _swiglu_bwd_mxfp4_to_mxfp4_kernel(
         k_odd = k_even + 1
         out_k = offs_b[:, None] * 16 + pair_idx[None, :]
 
-        gp = tl.load(gu_q_ptr + base_q + out_k, mask=b_mask[:, None], other=0).to(tl.int32)
+        gp = tl.load(gu_q_ptr + base_q + out_k, mask=b_mask[:, None], other=0)
         gs = (tl.load(gu_s_ptr + base_s + offs_b, mask=b_mask, other=0).to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        up = tl.load(gu_q_ptr + base_q + (W // 2) + out_k, mask=b_mask[:, None], other=0).to(tl.int32)
+        up = tl.load(gu_q_ptr + base_q + (W // 2) + out_k, mask=b_mask[:, None], other=0)
         us = (tl.load(gu_s_ptr + base_s + w_groups + offs_b, mask=b_mask, other=0).to(tl.int32) << 23).to(tl.float32, bitcast=True)
 
-        ge = _decode_e2m1_nibble(gp & 15) * gs[:, None]
-        go = _decode_e2m1_nibble((gp >> 4) & 15) * gs[:, None]
-        ue = _decode_e2m1_nibble(up & 15) * us[:, None]
-        uo = _decode_e2m1_nibble((up >> 4) & 15) * us[:, None]
+        ge_u, go_u = _unpack_e2m1x2_ptx(gp)
+        ue_u, uo_u = _unpack_e2m1x2_ptx(up)
+        ge = ge_u * gs[:, None]
+        go = go_u * gs[:, None]
+        ue = ue_u * us[:, None]
+        uo = uo_u * us[:, None]
 
         dye = tl.load(dy_ptr + row * W + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
         dyo = tl.load(dy_ptr + row * W + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
