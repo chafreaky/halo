@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+import weakref
 from contextvars import ContextVar
 
 import torch
@@ -233,14 +234,22 @@ def _normalized_message_states(norm, block_states, partial_block_states, _versio
 def _loop_message_scope(upstream, norm_forward):
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
-        if torch.compiler.is_compiling() or not self.training or not torch.is_grad_enabled():
+        if (
+            torch.compiler.is_compiling()
+            or not self.training
+            or not torch.is_grad_enabled()
+            or torch.is_inference_mode_enabled()
+        ):
             return upstream(self, *args, **kwargs)
         # The previous pass supplies the same tensors to every loop layer. Keep only that pass's last stack.
         normalize = functools.lru_cache(maxsize=1)(_normalized_message_states)
-        token = _message_normalizer.set((self.message_input, norm_forward, normalize))
+        pending = [] if getattr(self, "gradient_checkpointing", False) else None
+        token = _message_normalizer.set((self, norm_forward, normalize, pending))
         try:
             return upstream(self, *args, **kwargs)
         finally:
+            if pending is not None:
+                pending.clear()
             normalize.cache_clear()
             _message_normalizer.reset(token)
 
@@ -253,9 +262,12 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     norm = self.norm
     scope = None if torch.compiler.is_compiling() else _message_normalizer.get()
-    owner, norm_forward, normalize = scope or (None, None, None)
+    owner, norm_forward, normalize, pending = scope or (None, None, None, None)
+    if pending is not None:
+        pending.clear()
     if (
-        owner is self
+        owner is not None
+        and owner.message_input is self
         and self.training
         and type(norm) is inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm
         and getattr(norm.forward, "__func__", None) is norm_forward
@@ -278,12 +290,76 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
         )
         stacked_states = normalize(norm, block_states, partial_block_states, versions)
     else:
+        pending = None
         stacked_states = _normalized_message_states(norm, block_states, partial_block_states)
     hidden_size = stacked_states.shape[-1]
     queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ stacked_states
+    weights = weights.transpose(-1, -2)
+    messages = weights @ stacked_states
+    if (
+        pending is not None
+        and messages.device.type in ("cpu", "cuda")
+        and not torch.is_autocast_enabled(messages.device.type)
+        and (not messages.is_cuda or torch.backends.cuda.matmul.fp32_precision == "ieee")
+    ):
+        # Only the immediate decoder checkpoint may substitute the factors for this exact, unmodified message.
+        layer = owner.layers[owner.config.loop_layer_index_start + loop_layer_idx]
+        if (
+            getattr(layer, "gradient_checkpointing", False)
+            and getattr(getattr(layer, "_gradient_checkpointing_func", None), "_inkling_message_factors", False)
+            and not _has_module_hooks(layer)
+        ):
+            pending[:] = (weakref.ref(messages), messages._version, weights, stacked_states)
+    return messages
+
+
+def _checkpoint_message(checkpoint):
+    @functools.wraps(checkpoint)
+    def run(function, *args, **kwargs):
+        scope = None if torch.compiler.is_compiling() else _message_normalizer.get()
+        pending = scope[-1] if scope is not None else None
+        if not pending:
+            return checkpoint(function, *args, **kwargs)
+        original, version, weights, states = pending
+        pending.clear()
+        if (
+            len(args) != 3
+            or args[2] is not original()
+            or args[2]._version != version
+            or args[2]._backward_hooks
+            or args[2].retains_grad
+        ):
+            return checkpoint(function, *args, **kwargs)
+
+        def read_and_run(hidden, blocks, weights, states):
+            # The first reentrant pass has the original tensor on the caller's stack. Backward keeps only its factors.
+            message = None if torch.is_grad_enabled() else original()
+            return function(hidden, blocks, weights @ states if message is None else message)
+
+        return checkpoint(read_and_run, args[0], args[1], weights, states, **kwargs)
+
+    run._inkling_message_factors = True
+    return run
+
+
+def _enable_message_checkpoints(upstream):
+    @functools.wraps(upstream)
+    def enable(self, *args, **kwargs):
+        result = upstream(self, *args, **kwargs)
+        layer_types = (
+            inkling2_loop_modeling.Inkling2LoopSlidingLoopDecoderLayer,
+            inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer,
+        )
+        for layer in self.modules():
+            if type(layer) in layer_types and layer.gradient_checkpointing:
+                checkpoint = layer._gradient_checkpointing_func
+                if not getattr(checkpoint, "_inkling_message_factors", False):
+                    layer._gradient_checkpointing_func = _checkpoint_message(checkpoint)
+        return result
+
+    return enable
 
 
 def _relative_distance_forward(upstream):
@@ -550,6 +626,8 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+        pretrained = inkling2_loop_modeling.Inkling2LoopPreTrainedModel
+        pretrained._set_gradient_checkpointing = _enable_message_checkpoints(pretrained._set_gradient_checkpointing)
         text_model = inkling2_loop_modeling.Inkling2LoopTextModel
         patch_layer_forward(
             text_model,

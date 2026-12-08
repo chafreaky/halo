@@ -7,8 +7,10 @@ axes Inkling 2 refuses are refused for it by name."""
 from __future__ import annotations
 
 import functools
+import gc
 import importlib.util
 import re
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -173,6 +175,80 @@ def test_checkpointed_loop_messages_share_one_normalization_per_pass(monkeypatch
     for name, param in model.named_parameters():
         if name in grads:
             torch.testing.assert_close(grads[name], param.grad, atol=2e-6, rtol=1e-4, msg=name)
+
+
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_loop_checkpoints_save_factors_and_rebuild_dense_messages(reentrant):
+    model = _tiny()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    ids = _input_ids()
+    shape = (BATCH, SEQ, 4, model.config.hidden_size)
+
+    def forward_backward():
+        dense_inputs = set()
+
+        def pack(tensor):
+            if tensor.shape == shape:
+                dense_inputs.add(tensor.untyped_storage().data_ptr())
+            return tensor.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda value: value):
+            result = model(input_ids=ids, labels=ids)
+        result.loss.backward()
+        gradients = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+        model.zero_grad(set_to_none=True)
+        return len(dense_inputs), result.logits.detach(), gradients
+
+    compact, logits, grads = forward_backward()
+    for layer in model.model.layers[START:END]:
+        layer._gradient_checkpointing_func = layer._gradient_checkpointing_func.__wrapped__
+    dense, reference, expected = forward_backward()
+    assert dense - compact == (END - START) * (PASSES - 1)
+    torch.testing.assert_close(logits, reference, atol=0, rtol=0)
+    assert grads.keys() == expected.keys()
+    for name in grads:
+        torch.testing.assert_close(grads[name], expected[name], rtol=1e-4, atol=2e-6, msg=name)
+
+
+def test_reenabling_message_checkpoints_retains_no_model():
+    model = _tiny()
+    model.activation_checkpointing_enable()
+    model.gradient_checkpointing_enable()
+    check = model.model.layers[START]._gradient_checkpointing_func
+    assert check._inkling_message_factors and not getattr(check.__wrapped__, "_inkling_message_factors", False)
+    text_model = weakref.ref(model.model)
+    decoder = weakref.ref(model.model.layers[START])
+    del model
+    gc.collect()
+    assert text_model() is decoder() is None
+
+
+def test_message_checkpoint_preserves_mutations_and_clears_failed_forward():
+    model = _tiny().model
+    model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": True})
+    width = model.config.hidden_size
+    blocks = torch.randn(1, SEQ, 1, width, requires_grad=True)
+    partial = torch.randn(1, SEQ, width, requires_grad=True)
+    pending = []
+
+    def read(self):
+        message = self.message_input(blocks, partial, 0)
+        pending.append(inkling2._message_normalizer.get()[-1])
+        assert pending[0][0]() is message
+        with torch.no_grad():
+            message.add_(1)
+        run = self.layers[START]._gradient_checkpointing_func
+        result = run(lambda _h, _b, msg: msg.sum(), partial, blocks, message)
+        torch.testing.assert_close(result, message.sum(), rtol=0, atol=0)
+        assert not pending[0]
+        second = self.message_input(blocks, partial, 0)
+        assert pending[0][0]() is second
+        raise RuntimeError("test interrupted decoder")
+
+    with pytest.raises(RuntimeError, match="interrupted decoder"):
+        inkling2._loop_message_scope(read, type(model.message_input.norm).forward)(model)
+    assert inkling2._message_normalizer.get() is None
+    assert not pending[0]
 
 
 def test_message_normalization_invalidates_on_mutation_and_ends_with_the_forward():
