@@ -81,7 +81,7 @@ def kernel_on_cpu(calls: list | None = None):
 
     def traced(query, key, value, **kwargs):
         if calls is not None:
-                calls.append((query.shape[0], query.shape[2], key.shape[2]))
+            calls.append((query.shape[0], query.shape[2], key.shape[2]))
         return compiled(query, key, value, **kwargs)
 
     with (
@@ -461,3 +461,59 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_partitioned_full_attention_matches_unsplit_on_packed_and_empty_rows(monkeypatch):
+
+    torch.manual_seed(17)
+    batch, heads, kv_heads, seq, width, extent = 2, 4, 2, 271, 16, 31
+    positions = torch.stack([torch.arange(seq), torch.cat([torch.arange(65), torch.arange(seq - 65)])])
+    padding = torch.ones(batch, seq, dtype=torch.int64)
+    padding[0, :8] = 0
+    padding[1, 58:103] = 0
+    padding[1, 115::9] = 0
+    leaves = [
+        torch.randn(batch, heads, seq, width),
+        torch.randn(batch, kv_heads, seq, width),
+        torch.randn(batch, kv_heads, seq, width),
+        torch.randn(batch, seq, heads, extent).transpose(1, 2),
+        torch.randn(batch, heads, seq, 1),
+    ]
+    dy = torch.randn(batch, seq, heads, width)
+    monkeypatch.setattr(kernel, "_compiled_block_mask", create_block_mask)
+
+    def run(split):
+        monkeypatch.setattr(kernel, "_split_full_attention", lambda *a: split)
+        q, k, v, bias, sinks = [t.detach().requires_grad_() for t in leaves]
+        out, _ = kernel.inkling2_relative_flex_attention(
+            None, q, k, v, padding, width**-0.5, position_bias=bias, position_ids=positions, sinks=sinks
+        )
+        return (out, *torch.autograd.grad(out, (q, k, v, bias, sinks), dy))
+
+    with kernel_on_cpu():
+        stock, split = run(False), run(True)
+    for expected, got in zip(stock, split, strict=True):
+        torch.testing.assert_close(got, expected, atol=3e-6, rtol=4e-5)
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+def test_warmup_covers_near_far_and_single_call_signatures(monkeypatch):
+    # Exercise CUDA routing on the CPU AOT backend, which uses the same Dynamo guard inputs.
+    monkeypatch.setattr(
+        kernel,
+        "_split_full_attention",
+        lambda q, window, extent: window is None and q.shape[2] >= 2 * max(extent, kernel._TILE),
+    )
+    model = _model(torch.bfloat16).train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    calls = []
+    with kernel_on_cpu(calls):
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+        assert len(calls) == 8, "near and far kernels for singleton and batch, with and without gradients"
+        with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+            for length in (77, 301):
+                for training in (False, True):
+                    with torch.set_grad_enabled(training):
+                        logits = model(input_ids=_ids(model, 1, length), use_cache=False).logits
+                    if training:
+                        logits.float().square().mean().backward()
