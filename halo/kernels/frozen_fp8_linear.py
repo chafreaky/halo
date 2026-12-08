@@ -113,8 +113,90 @@ class _FrozenFP8Linear(torch.autograd.Function):
         return dx, None, None, None, None, None
 
 
+class _FrozenFP8LoRALinear(torch.autograd.Function):
+    """Fused SM120 FP8 frozen base linear + LoRA using in-place cuBLAS addmm epilogue.
+
+    Eliminates both forward (base + lora_out) and backward (dx_base + dx_lora) BF16 tensor
+    additions and intermediate allocations with zero extra saved activation VRAM.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_fp8: torch.Tensor,
+        w_fp8_t: torch.Tensor,
+        scale_out: torch.Tensor,
+        scale_in: torch.Tensor,
+        bias: torch.Tensor | None,
+        lora_a_w: torch.Tensor,
+        lora_b_w: torch.Tensor,
+        scaling: float,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        k_size = orig_shape[-1]
+        n_size = w_fp8.shape[0]
+        x_2d = x.reshape(-1, k_size)
+        a_fp8, a_s = _cached_quant_row_fp8(x_2d)
+        out_2d = torch._scaled_mm(
+            a_fp8,
+            w_fp8.t(),
+            scale_a=a_s.unsqueeze(1),
+            scale_b=scale_out,
+            bias=bias,
+            out_dtype=torch.bfloat16,
+        )
+        h_2d = F.linear(x_2d, lora_a_w)
+        torch.addmm(out_2d, h_2d, lora_b_w.t(), beta=1.0, alpha=scaling, out=out_2d)
+        ctx.save_for_backward(x_2d, h_2d, w_fp8_t, scale_in, lora_a_w, lora_b_w)
+        ctx.scaling = scaling
+        ctx.orig_shape = orig_shape
+        return out_2d.reshape(*orig_shape[:-1], n_size)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        global _LAST_QUANT_KEY, _LAST_QUANT_VAL
+        if _LAST_QUANT_VAL is not None:
+            _LAST_QUANT_KEY = None
+            _LAST_QUANT_VAL = None
+        x_2d, h_2d, w_fp8_t, scale_in, lora_a_w, lora_b_w = ctx.saved_tensors
+        scaling = ctx.scaling
+        orig_shape = ctx.orig_shape
+        n_size = grad_output.shape[-1]
+        k_size = orig_shape[-1]
+        dy_2d = grad_output.reshape(-1, n_size)
+
+        d_lora_b = None
+        if ctx.needs_input_grad[7]:
+            d_lora_b = torch.mm(dy_2d.t(), h_2d)
+            if scaling != 1.0:
+                d_lora_b.mul_(scaling)
+
+        dh_2d = torch.mm(dy_2d, lora_b_w)
+        if scaling != 1.0:
+            dh_2d.mul_(scaling)
+
+        d_lora_a = torch.mm(dh_2d.t(), x_2d) if ctx.needs_input_grad[6] else None
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dy_fp8, dy_s = quant_row_fp8(dy_2d)
+            dx_2d = torch._scaled_mm(
+                dy_fp8,
+                w_fp8_t.t(),
+                scale_a=dy_s.unsqueeze(1),
+                scale_b=scale_in,
+                out_dtype=torch.bfloat16,
+            )
+            torch.addmm(dx_2d, dh_2d, lora_a_w, beta=1.0, alpha=1.0, out=dx_2d)
+            dx = dx_2d.reshape(*orig_shape[:-1], k_size)
+
+        return dx, None, None, None, None, None, d_lora_a, d_lora_b, None
+
+
 _ORIG_LINEAR_FORWARD = nn.Linear.forward
 _LINEAR_PATCHED = False
+_PEFT_LORA_PATCHED: set[type] = set()
 # Map data_ptr -> (w_fp8_pad, w_fp8_t, scale_out, scale_in) so .detach() preserves FP8 metadata.
 _FP8_WEIGHT_META: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
@@ -155,6 +237,67 @@ def quantize_frozen_weight_dual_fp8(
     scale_in = (w_f.abs().amax(dim=0) / _FP8_MAX).clamp_min(1e-12).contiguous()
     w_fp8_t = (w_f.t() / scale_in[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
     return w_fp8, w_fp8_t, scale_out.view(1, -1), scale_in.view(1, -1)
+
+
+def _patch_peft_lora_linear_class(cls: type) -> None:
+    if cls in _PEFT_LORA_PATCHED:
+        return
+    orig_forward = cls.forward
+
+    def _patched_lora_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        if (
+            not args
+            and not kwargs
+            and not self.merged
+            and not self.disable_adapters
+            and len(self.active_adapters) == 1
+            and type(x) is torch.Tensor
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.numel() > 0
+            and isinstance(self.base_layer, nn.Linear)
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            w = self.base_layer.weight
+            adapter = self.active_adapters[0]
+            if (
+                w is not None
+                and w.dtype == _FP8_DTYPE
+                and hasattr(w, "_halo_fp8_w_t")
+                and not hasattr(w, "_halo_fp8_w_pad")
+                and adapter in self.lora_A
+                and adapter in self.lora_B
+                and not getattr(self, "use_dora", {}).get(adapter, False)
+            ):
+                lora_a = self.lora_A[adapter]
+                lora_b = self.lora_B[adapter]
+                drop = self.lora_dropout[adapter]
+                if (
+                    isinstance(lora_a, nn.Linear)
+                    and isinstance(lora_b, nn.Linear)
+                    and lora_a.bias is None
+                    and lora_b.bias is None
+                    and lora_a.weight.dtype == torch.bfloat16
+                    and lora_b.weight.dtype == torch.bfloat16
+                    and (isinstance(drop, nn.Identity) or getattr(drop, "p", 1.0) == 0.0)
+                    and (x.numel() // x.shape[-1]) % 16 == 0
+                ):
+                    return _FrozenFP8LoRALinear.apply(
+                        x,
+                        w,
+                        w._halo_fp8_w_t,
+                        w._halo_fp8_scale_out,
+                        w._halo_fp8_scale_in,
+                        self.base_layer.bias,
+                        lora_a.weight,
+                        lora_b.weight,
+                        float(self.scaling[adapter]),
+                    )
+        return orig_forward(self, x, *args, **kwargs)
+
+    cls.forward = _patched_lora_forward
+    _PEFT_LORA_PATCHED.add(cls)
 
 
 def quantize_frozen_inkling_linears_fp8(model: nn.Module) -> int:
@@ -208,6 +351,15 @@ def quantize_frozen_inkling_linears_fp8(model: nn.Module) -> int:
         if not _LINEAR_PATCHED:
             nn.Linear.forward = _patched_linear_forward
             _LINEAR_PATCHED = True
+        for module in model.modules():
+            if (
+                hasattr(module, "base_layer")
+                and hasattr(module, "lora_A")
+                and hasattr(module, "lora_B")
+                and hasattr(module, "active_adapters")
+                and isinstance(module.base_layer, nn.Linear)
+            ):
+                _patch_peft_lora_linear_class(type(module))
         torch.cuda.empty_cache()
         logger.info(f"Quantized {quantized} frozen nn.Linear layers to dual-layout FP8 on SM120")
     return quantized

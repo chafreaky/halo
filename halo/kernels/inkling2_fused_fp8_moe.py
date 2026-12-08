@@ -28,6 +28,51 @@ FUSE_FP8_MOE_PIPE = env_flag("HALO_INKLING_FP8_MOE_PIPE", True)
 _FP8_DTYPE = torch.float8_e4m3fn
 
 
+@triton.jit(do_not_specialize=["n_src"])
+def _gather_reduce_quant_mxfp4_kernel(
+    src_ptr,
+    weight_ptr,
+    inv_map_ptr,
+    out_ptr,
+    q_ptr,
+    s_ptr,
+    n_src,
+    H: tl.constexpr,
+    TOP_K: tl.constexpr,
+    G_CHUNK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    g0 = tl.program_id(1) * G_CHUNK
+    h_groups: tl.constexpr = H // 32
+    offs_b = g0 + tl.arange(0, G_CHUNK)
+    b_mask = offs_b < h_groups
+    pair_idx = tl.arange(0, 16)
+    k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
+    k_odd = k_even + 1
+    out_k = offs_b[:, None] * 16 + pair_idx[None, :]
+    acc_e = tl.zeros((G_CHUNK, 16), dtype=tl.float32)
+    acc_o = tl.zeros((G_CHUNK, 16), dtype=tl.float32)
+    for k in tl.static_range(TOP_K):
+        src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
+        valid = src_row < n_src
+        m2d = b_mask[:, None] & valid
+        base = src_row * H
+        xe = tl.load(src_ptr + base + k_even, mask=m2d, other=0.0).to(tl.float32)
+        xo = tl.load(src_ptr + base + k_odd, mask=m2d, other=0.0).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+        exp_i = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
+        inv_s = ((254 - exp_i) << 23).to(tl.float32, bitcast=True)
+        packed = _pack_e2m1x2_ptx(xe * inv_s[:, None], xo * inv_s[:, None])
+        tl.store(q_ptr + src_row * (H // 2) + out_k, packed, mask=m2d)
+        tl.store(s_ptr + src_row * h_groups + offs_b, exp_i.to(tl.uint8), mask=b_mask & valid)
+        w = tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
+        acc_e += xe * w
+        acc_o += xo * w
+    out_base = row * H
+    tl.store(out_ptr + out_base + k_even, acc_e.to(out_ptr.dtype.element_ty), mask=b_mask[:, None])
+    tl.store(out_ptr + out_base + k_odd, acc_o.to(out_ptr.dtype.element_ty), mask=b_mask[:, None])
+
+
 @triton.jit
 def _gather_quant_mxfp4_kernel(
     tokens_ptr,
@@ -591,18 +636,38 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
         expert_out = run_grouped_mm_fp8_prequant(sw_q, sw_s, down_w, down_ws, offs_i32, out_dtype=output_dtype)
         del sw_q, sw_s
 
-        # 5. Weighted unpermute -> out [N, H] + save expert_out (MXFP4 if MXFP4-bwd active, else FP8)
-        out = gather_reduce_rows(expert_out, inv_map_c, weights_c)
+        # 5. Weighted unpermute -> out [N, H] + save expert_out (fused 1-pass MXFP4 quant if active)
         weight_grad = ctx.needs_input_grad[1]
-        if weight_grad:
-            if use_mxfp4_bwd:
-                from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
-
-                exp_q, exp_s = quant_mxfp4(expert_out)
-            else:
-                exp_q, exp_s = quant_row_fp8(expert_out)
+        if weight_grad and use_mxfp4_bwd and H % 32 == 0 and expert_out.is_contiguous():
+            n_out, top_k = inv_map_c.shape
+            out = torch.empty((n_out, H), device=expert_out.device, dtype=expert_out.dtype)
+            exp_q = torch.empty((n_sorted, H // 2), device=expert_out.device, dtype=torch.uint8)
+            exp_s = torch.empty((n_sorted, H // 32), device=expert_out.device, dtype=torch.uint8)
+            g_chunk = 32
+            _gather_reduce_quant_mxfp4_kernel[(n_out, triton.cdiv(H // 32, g_chunk))](
+                expert_out,
+                weights_c,
+                inv_map_c,
+                out,
+                exp_q,
+                exp_s,
+                n_sorted,
+                H=H,
+                TOP_K=top_k,
+                G_CHUNK=g_chunk,
+                num_warps=4,
+            )
         else:
-            exp_q, exp_s = None, None
+            out = gather_reduce_rows(expert_out, inv_map_c, weights_c)
+            if weight_grad:
+                if use_mxfp4_bwd:
+                    from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
+
+                    exp_q, exp_s = quant_mxfp4(expert_out)
+                else:
+                    exp_q, exp_s = quant_row_fp8(expert_out)
+            else:
+                exp_q, exp_s = None, None
         del expert_out
 
         ctx.save_for_backward(

@@ -310,11 +310,11 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             gate_input = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1).to(
                 _linear_in_dtype(self.down_proj)
             )
-    gate_hidden_states = self.down_proj(gate_input).float()
+    gate_hidden_raw = self.down_proj(gate_input)
     if (
         _STAGE_GATE_LOGITS
-        and type(gate_hidden_states) is torch.Tensor
-        and gate_hidden_states.is_cuda
+        and type(gate_hidden_raw) is torch.Tensor
+        and gate_hidden_raw.is_cuda
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch._C._are_functorch_transforms_active()
@@ -330,9 +330,12 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             for proj in (self.forget_gate_proj, self.message_gate_proj)
         )
     ):
-        forget_logits = self.forget_gate_proj(gate_hidden_states.to(_linear_in_dtype(self.forget_gate_proj)))
-        gain_logits = self.message_gate_proj(gate_hidden_states.to(_linear_in_dtype(self.message_gate_proj)))
+        in_dt = _linear_in_dtype(self.forget_gate_proj)
+        gate_in = gate_hidden_raw if gate_hidden_raw.dtype == in_dt else gate_hidden_raw.to(in_dt)
+        forget_logits = self.forget_gate_proj(gate_in)
+        gain_logits = self.message_gate_proj(gate_in)
         return inkling2_message_gate_mix(hidden_states, message, forget_logits, gain_logits, projection_outputs=True)
+    gate_hidden_states = gate_hidden_raw.float()
     forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
     gain_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
     return inkling2_message_gate_mix(hidden_states, message, forget_logits, gain_logits)
