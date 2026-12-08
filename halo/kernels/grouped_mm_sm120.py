@@ -12,8 +12,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-_BM = 32
-_BN = 64
+_BM = 64
+_BN = 128
 _BK = 64
 
 
