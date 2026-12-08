@@ -117,3 +117,33 @@ def test_verification_rejects_grad_sensitive_forward(monkeypatch):
     fn = retained._measured_body(grad_sensitive, frame, lambda: None, observe, False, lambda: None)
     checkpoint(fn, x, use_reentrant=True).sum().backward()
     assert len(before) == 2 and not torch.equal(*before)
+
+
+def test_guard_traversal_keeps_order_aliases_and_descendant_hooks(monkeypatch):
+    def empty_module(cls):
+        module = cls.__new__(cls)
+        torch.nn.Module.__init__(module)
+        return module
+
+    layer = empty_module(retained.inkling.Inkling2LoopSlidingDecoderLayer)
+    layer.self_attn = empty_module(retained.inkling.Inkling2LoopSlidingAttention)
+    layer.self_attn.config = SimpleNamespace(_attn_implementation="inkling2_relative_flex")
+    expert = empty_module(retained.EPInkling2LoopMoELayer)
+    expert.ep_size = expert.expert_tp_size = 1
+    expert._use_grouped_mm = expert._expert_kernels_warmed = True
+    expert._expert_lora_attrs = frozenset()
+    expert._forced_topk_indices = None
+    expert._capture_routing = False
+    expert._perf = torch.profiler.record_function
+    layer.mlp = expert
+    shared = torch.nn.Identity()
+    layer.self_attn.shared = shared
+    expert.also_shared = shared
+    expert.add_module("unused", None)
+    monkeypatch.setattr(retained, "_observed", lambda: False)
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", lambda: "highest")
+    assert retained._layer_state(layer) == [(id(m), type(m).forward) for m in layer.modules()]
+    with shared.register_forward_pre_hook(lambda *args: None):
+        assert retained._layer_state(layer) is None
+    monkeypatch.setattr(shared, "named_modules", lambda *args: iter(()))
+    assert retained._layer_state(layer) is None

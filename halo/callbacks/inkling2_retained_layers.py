@@ -25,7 +25,20 @@ _LAYER_TYPES = (
     inkling.Inkling2LoopFullLoopDecoderLayer,
     inkling.Inkling2LoopSlidingLoopDecoderLayer,
 )
-_TORCH_TYPES = (nn.Linear, nn.Conv1d, nn.Identity, nn.Sigmoid, nn.Dropout, nn.ModuleDict, nn.ParameterDict)
+_SUPPORTED_MODULE_TYPES = frozenset(
+    (
+        nn.Linear,
+        nn.Conv1d,
+        nn.Identity,
+        nn.Sigmoid,
+        nn.Dropout,
+        nn.ModuleDict,
+        nn.ParameterDict,
+        EPInkling2LoopMoELayer,
+        LoraLinear,
+    )
+)
+_TENSOR_TYPES = (torch.Tensor, nn.Parameter, nn.Buffer)
 _HOOKS = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
 
 
@@ -67,6 +80,8 @@ def _layer_state(layer):
     expert = layer.mlp
     if (
         not layer.training
+        or "modules" in vars(layer)
+        or type(layer).modules is not nn.Module.modules
         or type(expert) is not EPInkling2LoopMoELayer
         or expert.ep_size != 1
         or expert.expert_tp_size != 1
@@ -85,14 +100,26 @@ def _layer_state(layer):
     ):
         return None
     state = []
-    for m in layer.modules():
+    seen = set()
+    stack = [layer]
+    while stack:
+        m = stack.pop()
+        if m is None or m in seen:
+            continue
+        seen.add(m)
         cls = type(m)
-        if (
-            cls not in (*_TORCH_TYPES, EPInkling2LoopMoELayer, LoraLinear)
-            and getattr(inkling, cls.__name__, None) is not cls
-        ):
+        if cls not in _SUPPORTED_MODULE_TYPES and getattr(inkling, cls.__name__, None) is not cls:
             return None
-        if "forward" in vars(m) or m._compiled_call_impl is not None or any(getattr(m, hook) for hook in _HOOKS):
+        if (
+            "forward" in vars(m)
+            or "named_modules" in vars(m)
+            or cls.named_modules is not nn.Module.named_modules
+            or m._compiled_call_impl is not None
+            or m._forward_hooks
+            or m._forward_pre_hooks
+            or m._backward_hooks
+            or m._backward_pre_hooks
+        ):
             return None
         if (cls is nn.Dropout and m.p) or not m.training:
             return None
@@ -100,12 +127,16 @@ def _layer_state(layer):
             if m.merged or m.disable_adapters or m.lora_variant:
                 return None
             state.append(tuple((name, m.scaling[name]) for name in m.active_adapters))
-        state.append((id(m), type(m).forward))
+        if m._modules:
+            stack.extend(reversed(m._modules.values()))
+        state.append((id(m), cls.forward))
+        if not m._parameters and not m._buffers:
+            continue
         for t in (*m._parameters.values(), *m._buffers.values()):
             if t is None:
                 continue
             if (
-                type(t) not in (torch.Tensor, nn.Parameter, nn.Buffer)
+                type(t) not in _TENSOR_TYPES
                 or not t.is_cuda
                 or t._backward_hooks
                 or getattr(t, "_post_accumulate_grad_hooks", None)
