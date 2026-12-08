@@ -496,6 +496,35 @@ def test_partitioned_full_attention_matches_unsplit_on_packed_and_empty_rows(mon
         torch.testing.assert_close(got, expected, atol=3e-6, rtol=4e-5)
 
 
+def test_partitioned_attention_keeps_sink_only_grad_and_respects_no_grad(monkeypatch):
+    torch.manual_seed(19)
+    batch, heads, seq, width, extent = 1, 2, 257, 8, 16
+    q = torch.randn(batch, heads, seq, width)
+    k = torch.randn(batch, heads, seq, width)
+    v = torch.randn(batch, heads, seq, width)
+    bias = torch.randn(batch, heads, seq, extent)
+    sinks = torch.randn(batch, heads, seq, 1, requires_grad=True)
+    monkeypatch.setattr(kernel, "_compiled_block_mask", create_block_mask)
+    monkeypatch.setattr(kernel, "_split_full_attention", lambda *args: True)
+
+    with kernel_on_cpu():
+        out, _ = kernel.inkling2_relative_flex_attention(
+            None, q, k, v, None, width**-0.5, position_bias=bias, sinks=sinks
+        )
+        out.square().sum().backward()
+        assert sinks.grad is not None
+        assert torch.isfinite(sinks.grad).all()
+        assert sinks.grad.abs().sum() > 0
+
+        sinks.grad = None
+        with torch.no_grad():
+            out, _ = kernel.inkling2_relative_flex_attention(
+                None, q, k, v, None, width**-0.5, position_bias=bias, sinks=sinks
+            )
+        assert not out.requires_grad
+        assert sinks.grad is None
+
+
 @pytest.mark.usefixtures("fresh_dynamo")
 def test_warmup_covers_near_far_and_single_call_signatures(monkeypatch):
     # Exercise CUDA routing on the CPU AOT backend, which uses the same Dynamo guard inputs.
@@ -508,8 +537,11 @@ def test_warmup_covers_near_far_and_single_call_signatures(monkeypatch):
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     calls = []
     with kernel_on_cpu(calls):
+        signatures = kernel._warmup_calls(model)
+        assert any(modes == {False, True} for modes in signatures.values()), "shared signature covers sliding and full"
+        expected_calls = sum(4 * (len(modes) + int(True in modes)) for modes in signatures.values())
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-        assert len(calls) == 8, "near and far kernels for singleton and batch, with and without gradients"
+        assert len(calls) == expected_calls, "both call patterns for singleton and batch, with and without gradients"
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
             for length in (77, 301):
                 for training in (False, True):

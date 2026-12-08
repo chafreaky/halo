@@ -307,8 +307,11 @@ def inkling2_relative_flex_attention(
         if split:
             far, far_aux = _compiled_flex(query, key, value, score_mod=None, block_mask=far_mask, **options)
             far, far_lse = far[:, :, :length], far_aux.lse[:, :, :length]
-            out = _merge_full_attention(out, lse, far, far_lse, sinks)
-            return out.transpose(1, 2).contiguous(), None
+    if split:
+        # Merge with the sinks under the caller's grad mode. The FlexAttention calls can run without gradients
+        # when only the sink is trainable, but the sink share must still retain its derivative.
+        out = _merge_full_attention(out, lse, far, far_lse, sinks)
+        return out.transpose(1, 2).contiguous(), None
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
@@ -326,7 +329,7 @@ def register_inkling2_relative_flex() -> str:
     return INKLING2_RELATIVE_FLEX
 
 
-def _warmup_calls(model: torch.nn.Module) -> dict[_WarmupCall, bool]:
+def _warmup_calls(model: torch.nn.Module) -> dict[_WarmupCall, set[bool]]:
     calls = {}
     for module in model.modules():
         if not isinstance(module, _ATTENTION_CLASSES) or module.config._attn_implementation != INKLING2_RELATIVE_FLEX:
@@ -341,7 +344,7 @@ def _warmup_calls(model: torch.nn.Module) -> dict[_WarmupCall, bool]:
         is_full = isinstance(
             module, (inkling2_modeling.Inkling2FullAttention, inkling2_loop_modeling.Inkling2LoopFullAttention)
         )
-        calls[call] = calls.get(call, False) or is_full
+        calls.setdefault(call, set()).add(is_full)
     return calls
 
 
@@ -358,31 +361,32 @@ def warm_inkling2_relative_flex_kernels(
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # off the tile edge and past the relative range; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
-        for batch in (1, 2):
-            row_positions = position_ids.expand(batch, -1).clone()
-            if batch == 2:
-                # A second document boundary verifies the batch-indexed mask path during warm-up.
-                row_positions[1] = torch.cat([torch.arange(span // 2), torch.arange(seq - span // 2)]).to(device)
-            for records_grad in (True, False):
+        for is_full in sorted(calls[call]):
+            for batch in (1, 2):
+                row_positions = position_ids.expand(batch, -1).clone()
+                if batch == 2:
+                    # A second document boundary verifies the batch-indexed mask path during warm-up.
+                    row_positions[1] = torch.cat([torch.arange(span // 2), torch.arange(seq - span // 2)]).to(device)
+                for records_grad in (True, False):
 
-                def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
-                    return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
+                    def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
+                        return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
 
-                out, _ = inkling2_relative_flex_attention(
-                    None,
-                    zeros(batch, call.heads, seq, call.head_dim),
-                    zeros(batch, call.kv_heads, seq, call.head_dim),
-                    zeros(batch, call.kv_heads, seq, call.head_dim),
-                    None,
-                    call.scaling,
-                    sliding_window=None if calls[call] else span,
-                    # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                    position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
-                    sinks=zeros(batch, call.heads, seq, 1),
-                    position_ids=row_positions,
-                )
-                if records_grad:
-                    out.sum().backward()
+                    out, _ = inkling2_relative_flex_attention(
+                        None,
+                        zeros(batch, call.heads, seq, call.head_dim),
+                        zeros(batch, call.kv_heads, seq, call.head_dim),
+                        zeros(batch, call.kv_heads, seq, call.head_dim),
+                        None,
+                        call.scaling,
+                        sliding_window=None if is_full else span,
+                        # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
+                        position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
+                        sinks=zeros(batch, call.heads, seq, 1),
+                        position_ids=row_positions,
+                    )
+                    if records_grad:
+                        out.sum().backward()
     logger.info(
         f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} signature(s) for "
         "singleton and batched (training and forward-only)"
