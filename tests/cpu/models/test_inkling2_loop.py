@@ -28,13 +28,14 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
 from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
-from halo.models.families import inkling2
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
+from halo.models.families import inkling2
 from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
     _message_attention_residual_forward,
+    _message_gate_forward,
     _router_forward,
     apply_inkling2_patches,
 )
@@ -108,6 +109,40 @@ def test_the_message_residual_matches_upstreams_attention():
         patched = _message_attention_residual_forward(module, block_states, partial, loop_layer)
         assert patched.shape == (2, 5, 4, hidden)
         torch.testing.assert_close(patched, upstream, rtol=1e-6, atol=1e-6)
+
+
+def test_message_gate_mix_preserves_module_hooks_and_projection_gradients():
+    config = loop_modeling.Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    module = loop_modeling.Inkling2LoopMessageGate(config).train()
+    assert loop_modeling.Inkling2LoopMessageGate.forward is _message_gate_forward
+    calls = dict.fromkeys(("module", "norm", "down", "forget", "gain"), 0)
+    for name, submodule in (
+        ("module", module),
+        ("norm", module.norm),
+        ("down", module.down_proj),
+        ("forget", module.forget_gate_proj),
+        ("gain", module.message_gate_proj),
+    ):
+        submodule.register_forward_hook(lambda *_args, name=name: calls.__setitem__(name, calls[name] + 1))
+
+    hidden = torch.randn(2, 7, config.hidden_size, requires_grad=True)
+    message = torch.randn_like(hidden, requires_grad=True)
+    output = module(hidden, message)
+    assert calls == {"module": 1, "norm": 2, "down": 1, "forget": 1, "gain": 1}
+    parameters = tuple(module.parameters())
+    actual_grads = torch.autograd.grad(output.square().sum(), (hidden, message, *parameters))
+
+    ref_hidden = hidden.detach().clone().requires_grad_()
+    ref_message = message.detach().clone().requires_grad_()
+    normed = torch.cat([module.norm(ref_hidden), module.norm(ref_message)], dim=-1)
+    normed = module.down_proj(normed.to(module.down_proj.weight.dtype)).float()
+    forget = torch.tanh(module.forget_gate_proj(normed))
+    gain = torch.tanh(module.message_gate_proj(normed))
+    expected = (1 - forget) * ref_hidden.float() + gain * ref_message.float()
+    expected_grads = torch.autograd.grad(expected.square().sum(), (ref_hidden, ref_message, *parameters))
+    torch.testing.assert_close(output, expected, rtol=0.0, atol=0.0)
+    for actual, reference in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0.0, atol=0.0)
 
 
 def _count_block_calls(model) -> dict[int, int]:

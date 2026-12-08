@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.cuda import libdevice
 
 from halo.kernels.hyper_connection import inject_streams, require_shape
 
@@ -109,6 +110,90 @@ def _mix_bwd_kernel(
     tl.store(dnormed_ptr + cells, (product_grad * gate).to(dtype), mask=in_cell)
 
 
+@triton.jit(do_not_specialize=["n"])
+def _inkling2_message_gate_mix_fwd_kernel(
+    hidden_ptr, message_ptr, forget_ptr, gain_ptr, out_ptr, n, BLOCK: tl.constexpr
+):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    hidden = tl.load(hidden_ptr + offsets, mask, other=0.0)
+    message = tl.load(message_ptr + offsets, mask, other=0.0)
+    forget = libdevice.tanh(tl.load(forget_ptr + offsets, mask, other=0.0))
+    gain = libdevice.tanh(tl.load(gain_ptr + offsets, mask, other=0.0))
+    tl.store(out_ptr + offsets, (1.0 - forget) * hidden + gain * message, mask)
+
+
+@triton.jit(do_not_specialize=["n"])
+def _inkling2_message_gate_mix_bwd_kernel(
+    hidden_ptr,
+    message_ptr,
+    forget_ptr,
+    gain_ptr,
+    grad_ptr,
+    dhidden_ptr,
+    dmessage_ptr,
+    dforget_ptr,
+    dgain_ptr,
+    n,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    hidden = tl.load(hidden_ptr + offsets, mask, other=0.0)
+    message = tl.load(message_ptr + offsets, mask, other=0.0)
+    forget = libdevice.tanh(tl.load(forget_ptr + offsets, mask, other=0.0))
+    gain = libdevice.tanh(tl.load(gain_ptr + offsets, mask, other=0.0))
+    grad = tl.load(grad_ptr + offsets, mask, other=0.0)
+    tl.store(dhidden_ptr + offsets, grad * (1.0 - forget), mask)
+    tl.store(dmessage_ptr + offsets, grad * gain, mask)
+    tl.store(dforget_ptr + offsets, grad * (-hidden) * (1.0 - forget * forget), mask)
+    tl.store(dgain_ptr + offsets, grad * message * (1.0 - gain * gain), mask)
+
+
+class _Inkling2MessageGateMix(torch.autograd.Function):
+    """Fuse only Inkling-2-Mini's final tanh and mix; its norm and projection modules still run normally."""
+
+    @staticmethod
+    def forward(ctx, hidden, message, forget_logits, gain_logits):
+        out = torch.empty_like(hidden)
+        _inkling2_message_gate_mix_fwd_kernel[(triton.cdiv(hidden.numel(), 512),)](
+            hidden, message, forget_logits, gain_logits, out, hidden.numel(), BLOCK=512, num_warps=4,
+            enable_fp_fusion=False,
+        )
+        ctx.save_for_backward(hidden, message, forget_logits, gain_logits)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        hidden, message, forget_logits, gain_logits = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            # Keep higher-order differentiation on regular autograd operations.
+            forget = torch.tanh(forget_logits)
+            gain = torch.tanh(gain_logits)
+            return (
+                grad_out * (1.0 - forget),
+                grad_out * gain,
+                grad_out * (-hidden) * (1.0 - forget.square()),
+                grad_out * message * (1.0 - gain.square()),
+            )
+
+        grad_out = grad_out.contiguous()
+        gradients = tuple(torch.empty_like(value) for value in (hidden, message, forget_logits, gain_logits))
+        _inkling2_message_gate_mix_bwd_kernel[(triton.cdiv(hidden.numel(), 512),)](
+            hidden,
+            message,
+            forget_logits,
+            gain_logits,
+            grad_out,
+            *gradients,
+            hidden.numel(),
+            BLOCK=512,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        return gradients
+
+
 class _GroupedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, streams: int) -> torch.Tensor:
@@ -198,6 +283,45 @@ def gate_mix(normed: torch.Tensor, down: torch.Tensor, w_up: torch.Tensor, strea
     streams * hidden]`` ``normed``, ``[rows, rank]`` ``down`` and a ``[streams * hidden, rank]`` ``w_up``; the roundings
     to the streams' dtype are the eager form's."""
     return _GateMix.apply(normed, down, w_up, streams)
+
+
+def _inkling2_message_gate_mix_eager(
+    hidden: torch.Tensor, message: torch.Tensor, forget_logits: torch.Tensor, gain_logits: torch.Tensor
+) -> torch.Tensor:
+    forget = torch.tanh(forget_logits)
+    gain = torch.tanh(gain_logits)
+    return (1.0 - forget) * hidden + gain * message
+
+
+def inkling2_message_gate_mix(
+    hidden: torch.Tensor, message: torch.Tensor, forget_logits: torch.Tensor, gain_logits: torch.Tensor
+) -> torch.Tensor:
+    """Fuse Inkling-2-Mini's final fp32 ``tanh`` gates and elementwise residual mix when inputs are CUDA-contiguous.
+
+    The caller must run its norm and projection modules first. CPU, compiled, inference, transformed, subclassed,
+    non-fp32, non-contiguous, or mismatched inputs use the eager arithmetic.
+    """
+    values = (hidden, message, forget_logits, gain_logits)
+    if (
+        torch.compiler.is_compiling()
+        or torch.is_inference_mode_enabled()
+        or torch._C._are_functorch_transforms_active()
+        or any(type(value) is not torch.Tensor for value in values)
+        or any(value.device.type != "cuda" or value.dtype != torch.float32 or not value.is_contiguous() for value in values)
+        or any(value.device != hidden.device for value in values[1:])
+        or any(value.shape != hidden.shape for value in values[1:])
+        or not hidden.numel()
+        or any(torch.is_inference(value) for value in values)
+    ):
+        return _inkling2_message_gate_mix_eager(*values)
+    return _Inkling2MessageGateMix.apply(*values)
+
+
+def warm_inkling2_message_gate_mix(device: torch.device) -> None:
+    """Compile forward and backward once for the fixed fp32 elementwise kernel used by Inkling-2-Mini."""
+    values = tuple(torch.zeros(513, device=device, dtype=torch.float32, requires_grad=True) for _ in range(4))
+    out = inkling2_message_gate_mix(*values)
+    torch.autograd.grad(out, values, torch.ones_like(out))
 
 
 def warm_gated_residual_kernels(

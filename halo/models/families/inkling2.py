@@ -13,6 +13,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.gated_residual import inkling2_message_gate_mix, warm_inkling2_message_gate_mix
 from halo.kernels.softcapped_swiglu import SUPPORTED_DTYPES as SWIGLU_DTYPES
 from halo.kernels.softcapped_swiglu import SoftcappedSwiGLU, warm_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -150,6 +151,21 @@ def _warm_unweighted_rms_norm(model: nn.Module) -> None:
         torch.autograd.grad(y, x, grad_outputs=torch.ones_like(y))
 
 
+def _warm_inkling2_message_gate(model: nn.Module) -> None:
+    """Compile the fp32 message-gate mix before the measured forward/backward step."""
+    if not torch.cuda.is_available() or not model_type_matches(getattr(model, "config", None), "inkling2"):
+        return
+    devices = {
+        parameter.device
+        for module in model.modules()
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
+        for parameter in module.parameters()
+        if parameter.is_cuda
+    }
+    for device in devices:
+        warm_inkling2_message_gate_mix(device)
+
+
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
@@ -189,9 +205,9 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
-    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
-    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
-    return (1 - forget_gate) * hidden_states + message_gate * message
+    forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
+    gain_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
+    return inkling2_message_gate_mix(hidden_states, message, forget_logits, gain_logits)
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
@@ -452,6 +468,7 @@ def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_expert_activation)
     register_kernel_warmup(_warm_unweighted_rms_norm)
+    register_kernel_warmup(_warm_inkling2_message_gate)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
