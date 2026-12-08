@@ -468,6 +468,10 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     """Quantize frozen 3D BF16 MoE expert weights to FP8 in-place on SM120, freeing half their VRAM."""
     if not FUSE_FP8_EXPERTS or not torch.cuda.is_available():
         return 0
+    use_mxfp4_bwd = env_flag("HALO_INKLING_MXFP4_BWD", False)
+    if use_mxfp4_bwd:
+        from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
+
     quantized = 0
     freed_bytes = 0
     for module in model.modules():
@@ -486,11 +490,20 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                 continue
             with torch.no_grad():
                 w = param.data
+                E, K, N = w.shape
                 scales = (w.abs().amax(dim=(1, 2)).float() / _FP8_MAX).clamp_min(1e-12).contiguous()
                 w_fp8 = (w.float() / scales[:, None, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+                bwd_q = bwd_s = None
+                if use_mxfp4_bwd and K % 128 == 0 and N % 128 == 0:
+                    bwd_q, bwd_s = quant_mxfp4(w.contiguous().view(E * K, N))
+                    bwd_q = bwd_q.view(E, K, N // 2).contiguous()
+                    bwd_s = bwd_s.view(E, K, N // 32).contiguous()
                 freed_bytes += w.numel() * w.element_size() - w_fp8.numel() * w_fp8.element_size()
                 param.data = w_fp8
                 setattr(param, FP8_SCALE_ATTR, scales)
+                if bwd_q is not None:
+                    setattr(param, "_halo_mxfp4_bwd_q", bwd_q)
+                    setattr(param, "_halo_mxfp4_bwd_s", bwd_s)
                 quantized += 1
     if quantized:
         torch.cuda.empty_cache()

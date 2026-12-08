@@ -128,7 +128,7 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
         from halo.kernels.chunked_frozen_head_metrics import (  # noqa: PLC0415
             METRIC_BLOCK_V,
             mutated_gradient_metrics_kernel,
-            quant_row_fp8_pad_kernel,
+            quant_row_fp8_pad_from_scale_kernel,
             softcap_bf16_to_fp32_kernel,
         )
 
@@ -138,8 +138,13 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
 
             w_fp8_pad, w_fp8_t, w_scale_out, w_scale_in = fp8_meta
             vocab_pad = w_fp8_pad.shape[0]
-            dl_fp8_buf = torch.empty((chunk_size, vocab_pad), device=hidden.device, dtype=torch.float8_e4m3fn)
-            dl_s_buf = torch.empty((chunk_size,), device=hidden.device, dtype=torch.float32)
+            buf_rows = ((chunk_size + 15) // 16) * 16
+            dl_fp8_buf = torch.empty((buf_rows, vocab_pad), device=hidden.device, dtype=torch.float8_e4m3fn)
+            dl_s_buf = torch.empty((buf_rows,), device=hidden.device, dtype=torch.float32)
+            q_block_v = 2048
+            q_grid_v = triton.cdiv(vocab_pad, q_block_v)
+        else:
+            dl_s_buf = loss_sum
 
         logits_buf = torch.empty((chunk_size, vocab), device=hidden.device, dtype=torch.float32)
         tanh_buf = torch.empty((chunk_size, vocab), device=hidden.device, dtype=torch.bfloat16)
@@ -184,6 +189,7 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
 
             row_entropy = torch.empty((m_chunk,), device=hidden.device, dtype=torch.float32)
             row_prediction = torch.empty((m_chunk,), device=hidden.device, dtype=torch.int32)
+            track_scale = is_fp8_weight and fuse_epilogue
             mutated_gradient_metrics_kernel[(m_chunk,)](
                 logits,
                 y,
@@ -192,9 +198,11 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
                 metric_divisor,
                 tanh_values,
                 normalization_scale,
+                dl_s_buf,
                 vocab,
                 BLOCK_V=METRIC_BLOCK_V,
                 FUSE_EPILOGUE=fuse_epilogue,
+                TRACK_SCALE=track_scale,
                 num_warps=4,
             )
             entropy_sum.add_((row_entropy * mask).sum())
@@ -214,8 +222,10 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
                 m_pad = m_chunk + pad_m
                 dl_fp8 = dl_fp8_buf[:m_pad]
                 dl_s = dl_s_buf[:m_pad]
-                quant_row_fp8_pad_kernel[(m_chunk,)](
-                    logits, dl_fp8, dl_s, vocab=vocab, vocab_pad=vocab_pad, BLOCK_V=4096, num_warps=8
+                if not track_scale:
+                    dl_s[:m_chunk] = (logits.abs().amax(dim=1) / 448.0).clamp_min(1e-12)
+                quant_row_fp8_pad_from_scale_kernel[(m_chunk, q_grid_v)](
+                    logits, dl_fp8, dl_s, vocab=vocab, vocab_pad=vocab_pad, BLOCK_V=q_block_v, num_warps=4
                 )
                 if pad_m:
                     dl_fp8[m_chunk:m_pad].zero_()

@@ -23,6 +23,26 @@ logger = logging.getLogger(__name__)
 FUSE_FP8_LINEARS = env_flag("HALO_INKLING_FP8_LINEARS", True)
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
+# 1-entry cache so q_proj/k_proj/v_proj/output_gate_proj sharing the same x only quantize x once.
+_LAST_QUANT_KEY: tuple[int, tuple[int, ...], tuple[int, ...], int, int] | None = None
+_LAST_QUANT_VAL: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
+def _cached_quant_row_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    global _LAST_QUANT_KEY, _LAST_QUANT_VAL
+    key = (
+        x_2d.data_ptr(),
+        tuple(x_2d.shape),
+        tuple(x_2d.stride()),
+        x_2d._version,
+        torch.cuda.current_stream(x_2d.device).cuda_stream,
+    )
+    if _LAST_QUANT_KEY == key and _LAST_QUANT_VAL is not None:
+        return _LAST_QUANT_VAL
+    a_fp8, a_s = quant_row_fp8(x_2d)
+    _LAST_QUANT_KEY = key
+    _LAST_QUANT_VAL = (a_fp8, a_s)
+    return a_fp8, a_s
 
 
 class _FrozenFP8Linear(torch.autograd.Function):
@@ -45,7 +65,7 @@ class _FrozenFP8Linear(torch.autograd.Function):
             ctx.save_for_backward(w_fp8_t, scale_in)
             return torch.empty((*orig_shape[:-1], n_size), device=x.device, dtype=x.dtype)
         if m_size % 16 == 0 and x.dtype == torch.bfloat16:
-            a_fp8, a_s = quant_row_fp8(x_2d)
+            a_fp8, a_s = _cached_quant_row_fp8(x_2d)
             out_2d = torch._scaled_mm(
                 a_fp8,
                 w_fp8.t(),
@@ -63,6 +83,10 @@ class _FrozenFP8Linear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
+        global _LAST_QUANT_KEY, _LAST_QUANT_VAL
+        if _LAST_QUANT_VAL is not None:
+            _LAST_QUANT_KEY = None
+            _LAST_QUANT_VAL = None
         w_fp8_t, scale_in = ctx.saved_tensors
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None

@@ -288,11 +288,24 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
             num_warps=(8 if bh >= 4096 else 4),
         )
 
-        # 2. down_proj backward (NT TMA FP8) -> d_swiglu [M, W]
-        d_swiglu = run_grouped_mm_fp8_prequant(
-            dexp_q, dexp_s, down_w.transpose(-2, -1), down_ws, offs_i32, out_dtype=ctx.output_dtype
-        )
-        del dexp_q, dexp_s
+        # 2. down_proj backward (MXFP4 or NT TMA FP8) -> d_swiglu [M, W]
+        down_bwd_q = getattr(down_w, "_halo_mxfp4_bwd_q", None)
+        if down_bwd_q is not None:
+            from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4, run_grouped_mm_mxfp4_prequant  # noqa: PLC0415
+
+            dexp_bf16 = (dexp_q.to(torch.float32) * dexp_s[:, None]).to(torch.bfloat16)
+            del dexp_q, dexp_s
+            dm_q, dm_s = quant_mxfp4(dexp_bf16)
+            del dexp_bf16
+            d_swiglu = run_grouped_mm_mxfp4_prequant(
+                dm_q, dm_s, down_bwd_q, getattr(down_w, "_halo_mxfp4_bwd_s"), offs_i32, out_dtype=ctx.output_dtype
+            )
+            del dm_q, dm_s
+        else:
+            d_swiglu = run_grouped_mm_fp8_prequant(
+                dexp_q, dexp_s, down_w.transpose(-2, -1), down_ws, offs_i32, out_dtype=ctx.output_dtype
+            )
+            del dexp_q, dexp_s
 
         # 3. Fused SwiGLU backward (from FP8 gate_up) -> FP8 d_gate_up [M, 2W]
         dgu_q = torch.empty((n_sorted, 2 * W), device=grad_out.device, dtype=_FP8_DTYPE)
@@ -315,11 +328,24 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
         )
         del d_swiglu
 
-        # 4. gate_up_proj backward (NT TMA FP8) -> d_sorted [M, H]
-        d_sorted = run_grouped_mm_fp8_prequant(
-            dgu_q, dgu_s, gate_up_w.transpose(-2, -1), gate_up_ws, offs_i32, out_dtype=ctx.output_dtype
-        )
-        del dgu_q, dgu_s
+        # 4. gate_up_proj backward (MXFP4 or NT TMA FP8) -> d_sorted [M, H]
+        gu_bwd_q = getattr(gate_up_w, "_halo_mxfp4_bwd_q", None)
+        if gu_bwd_q is not None:
+            from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4, run_grouped_mm_mxfp4_prequant  # noqa: PLC0415
+
+            dgu_bf16 = (dgu_q.to(torch.float32) * dgu_s[:, None]).to(torch.bfloat16)
+            del dgu_q, dgu_s
+            gm_q, gm_s = quant_mxfp4(dgu_bf16)
+            del dgu_bf16
+            d_sorted = run_grouped_mm_mxfp4_prequant(
+                gm_q, gm_s, gu_bwd_q, getattr(gate_up_w, "_halo_mxfp4_bwd_s"), offs_i32, out_dtype=ctx.output_dtype
+            )
+            del gm_q, gm_s
+        else:
+            d_sorted = run_grouped_mm_fp8_prequant(
+                dgu_q, dgu_s, gate_up_w.transpose(-2, -1), gate_up_ws, offs_i32, out_dtype=ctx.output_dtype
+            )
+            del dgu_q, dgu_s
 
         # 5. Gather-reduce backward -> d_tokens [N, H]
         d_tokens = gather_reduce_rows(d_sorted, inv_map_c)

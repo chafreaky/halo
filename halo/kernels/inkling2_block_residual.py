@@ -201,11 +201,15 @@ def _fused_row_dot_kernel(
     row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
         return
-    cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden
-    a = tl.load(a_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-    b = tl.load(b_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + row, tl.sum(a * b, axis=0))
+    base = row * hidden
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for start in range(0, hidden, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        mask = cols < hidden
+        a = tl.load(a_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(b_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        acc += a * b
+    tl.store(out_ptr + row, tl.sum(acc, axis=0))
 
 
 def _fused_row_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -216,9 +220,7 @@ def _fused_row_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     b_c = b.contiguous()
     out = torch.empty(rows, device=a.device, dtype=torch.float32)
     if n_rows > 0:
-        _fused_row_dot_kernel[(n_rows,)](
-            a_c, b_c, out, n_rows, hidden, BLOCK_H=triton.next_power_of_2(hidden), num_warps=4
-        )
+        _fused_row_dot_kernel[(n_rows,)](a_c, b_c, out, n_rows, hidden, BLOCK_H=256, num_warps=4)
     return out
 
 
