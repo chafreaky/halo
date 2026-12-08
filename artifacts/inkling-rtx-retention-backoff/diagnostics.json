@@ -1,0 +1,44 @@
+{
+  "run_id": "rtx-retention-backoff-01",
+  "classification": "Unpaired single-run diagnostics, stock from separate prior launches",
+  "points": {
+    "2048x1": {
+      "rate": 2651.343721546644,
+      "allocated_gib": 79.80989837646484,
+      "stock_median_rate": 1603.983690672967,
+      "diagnostic_checks_against_archived_stock": {
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "step1_loss": {
+          "head": [
+            1.4004021883010864
+          ],
+          "band": [
+            1.3896569752693175,
+            1.4177308535575868
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    }
+  }
+}

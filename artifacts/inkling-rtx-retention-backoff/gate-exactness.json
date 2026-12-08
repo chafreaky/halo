@@ -1,0 +1,250 @@
+{
+  "source_commit": "243ab4f898433f9a06531e8f56fc51d22734b150",
+  "kernel_grad_fn": "_Inkling2MessageGateMixBackward",
+  "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "shape": {
+    "batch": 8,
+    "sequence": 128,
+    "hidden": 2304
+  },
+  "strides": {
+    "hidden": [
+      884736,
+      6912,
+      1
+    ],
+    "message": [
+      1179648,
+      9216,
+      1
+    ],
+    "forget": [
+      294912,
+      2304,
+      1
+    ],
+    "gain": [
+      294912,
+      2304,
+      1
+    ]
+  },
+  "synthetic_parameters": {
+    "seed": 31008,
+    "state_std": 0.75,
+    "logit_std": 0.5,
+    "cotangent_std": 0.0001
+  },
+  "input_rms": {
+    "hidden": {
+      "rms": 0.7499393820762634,
+      "mean_abs": 0.5985626578330994,
+      "max_abs": 3.8866491317749023
+    },
+    "message": {
+      "rms": 0.7505271434783936,
+      "mean_abs": 0.5988309979438782,
+      "max_abs": 3.8891725540161133
+    },
+    "forget_logits": {
+      "rms": 0.5003282427787781,
+      "mean_abs": 0.39914023876190186,
+      "max_abs": 2.5975072383880615
+    },
+    "gain_logits": {
+      "rms": 0.5000743269920349,
+      "mean_abs": 0.39893999695777893,
+      "max_abs": 2.587920665740967
+    },
+    "cotangent": {
+      "rms": 0.00010004289651988074,
+      "mean_abs": 7.982298848219216e-05,
+      "max_abs": 0.0005320736090652645
+    }
+  },
+  "grad_rms": {
+    "hidden_source": {
+      "rms": 6.253884203033522e-05,
+      "mean_abs": 2.658923767739907e-05,
+      "max_abs": 0.0007460249471478164
+    },
+    "message_source": {
+      "rms": 2.085389496642165e-05,
+      "mean_abs": 6.982364538998809e-06,
+      "max_abs": 0.0004047122783958912
+    },
+    "forget_logits": {
+      "rms": 6.350455078063533e-05,
+      "mean_abs": 3.947081131627783e-05,
+      "max_abs": 0.0009776693768799305
+    },
+    "gain_logits": {
+      "rms": 6.353128992486745e-05,
+      "mean_abs": 3.948461016989313e-05,
+      "max_abs": 0.00105471967253834
+    }
+  },
+  "comparisons": {
+    "forward_total": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "tanh_forget_torch_vs_libdevice": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "tanh_gain_torch_vs_libdevice": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "tanh_backward_forget_torch_autograd_vs_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 265712,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 16
+    },
+    "tanh_backward_gain_torch_autograd_vs_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 266353,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 12
+    },
+    "tanh_backward_forget_fma_vs_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 265712,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 16
+    },
+    "tanh_backward_gain_fma_vs_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 266353,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 12
+    },
+    "tanh_backward_forget_triton_fma_vs_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 265712,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 16
+    },
+    "tanh_backward_gain_triton_fma_vs_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 266353,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 12
+    },
+    "tanh_backward_forget_torch_vs_triton_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 265712,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 16
+    },
+    "tanh_backward_gain_torch_vs_triton_split": {
+      "bit_exact": false,
+      "bitwise_mismatches": 266353,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 12
+    },
+    "tanh_backward_forget_torch_autograd_vs_triton_fma": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "tanh_backward_gain_torch_autograd_vs_triton_fma": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "grad_hidden_source": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 7077888,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "grad_message_source": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 9437184,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "grad_forget_logits": {
+      "bit_exact": false,
+      "bitwise_mismatches": 265712,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 16
+    },
+    "grad_gain_logits": {
+      "bit_exact": false,
+      "bitwise_mismatches": 266353,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 12
+    },
+    "actual_forget_grad_vs_torch_tanh_autograd": {
+      "bit_exact": false,
+      "bitwise_mismatches": 265712,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 16
+    },
+    "actual_gain_grad_vs_torch_tanh_autograd": {
+      "bit_exact": false,
+      "bitwise_mismatches": 266353,
+      "elements": 2359296,
+      "max_abs": 5.820766091346741e-11,
+      "max_ulp": 12
+    },
+    "actual_forget_grad_vs_triton_split": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "actual_gain_grad_vs_triton_split": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "actual_forget_grad_vs_formula": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    },
+    "actual_gain_grad_vs_formula": {
+      "bit_exact": true,
+      "bitwise_mismatches": 0,
+      "elements": 2359296,
+      "max_abs": 0.0,
+      "max_ulp": 0
+    }
+  }
+}
