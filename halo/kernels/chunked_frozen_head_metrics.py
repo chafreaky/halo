@@ -7,9 +7,24 @@ METRIC_BLOCK_V = 4096
 
 
 @triton.jit
-def mutated_gradient_metrics_kernel(gradient, entropy, prediction, vocab: tl.constexpr, BLOCK_V: tl.constexpr):
-    """Entropy and first-index argmax of a CE-mutated row, in one vocabulary sweep with bounded registers."""
+def mutated_gradient_metrics_kernel(
+    gradient,
+    labels,
+    entropy,
+    prediction,
+    divisor,
+    vocab: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Metrics from the CE-mutated row without modifying the buffer needed later for dX."""
     row = tl.program_id(0)
+    label = tl.load(labels + row)
+    if label == -100:
+        tl.store(entropy + row, 0.0)
+        tl.store(prediction + row, 0)
+        return
+
+    row_divisor = tl.load(divisor)
     columns = tl.arange(0, BLOCK_V)
     row_pointer = gradient + row * vocab
     running_max = -float("inf")
@@ -21,6 +36,7 @@ def mutated_gradient_metrics_kernel(gradient, entropy, prediction, vocab: tl.con
         offsets = block * BLOCK_V + columns
         valid = offsets < vocab
         values = tl.load(row_pointer + offsets, mask=valid, other=-float("inf"))
+        values = values / row_divisor
         tile_max = tl.max(values, 0)
         tile_argmax = tl.min(tl.where(valid & (values == tile_max), offsets, vocab), 0)
         next_max = tl.maximum(running_max, tile_max)

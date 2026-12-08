@@ -71,15 +71,15 @@ def _liger_ce_ops():
 
 
 class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
-    """Bounded frozen-head CE using Liger's pinned mutation and recomputing projection in backward.
+    """Bounded frozen-head CE using Liger's pinned mutation and forward-precomputed unit-scale dX.
 
-    Recomputing keeps the caller's scalar gradient scale ahead of the BF16 cast and input-gradient GEMM, exactly as in
-    the reference backward. The old implementation also recomputed in backward, but retained several extra full
-    ``chunk × vocab`` FP32 arrays to form loss, entropy and accuracy.
+    The ordinary unit-upstream-scale backward only returns the saved dX. Arbitrary scales and create_graph requests
+    use a differentiable bounded replay. Forward reuses each chunk’s projected logits to compute its input
+    gradient, applying the loss denominator before the BF16 cast and input-gradient GEMM.
     """
 
     @staticmethod
-    def forward(ctx, hidden, weight, labels, chunk_size, softcap, use_sum_reduction):
+    def forward(ctx, hidden, weight, labels, chunk_size, softcap, use_sum_reduction, loss_denominator):
         if hidden.ndim != 3 or labels.shape != hidden.shape[:2]:
             raise ValueError("expected hidden [batch, sequence, hidden] and labels [batch, sequence]")
         if weight.ndim != 2 or hidden.shape[-1] != weight.shape[-1]:
@@ -96,10 +96,18 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
         flat_labels = labels.reshape(-1)
         valid = flat_labels != -100
         valid_count = valid.sum(dtype=torch.float32)
+        denominator = (
+            valid_count
+            if loss_denominator is None
+            else torch.as_tensor(loss_denominator, device=hidden.device, dtype=torch.float32)
+        )
+        normalization_scale = torch.ones_like(denominator) / denominator
+        metric_divisor = valid_count.clamp_min(1.0) if not use_sum_reduction else torch.ones_like(valid_count)
         loss_sum = hidden.new_zeros((), dtype=torch.float32)
         entropy_sum = loss_sum.clone()
         correct_sum = loss_sum.clone()
         count = loss_sum.clone()
+        grad_hidden = torch.empty_like(hidden).reshape(-1, hidden.shape[-1])
         from halo.kernels.chunked_frozen_head_metrics import (  # noqa: PLC0415
             METRIC_BLOCK_V,
             mutated_gradient_metrics_kernel,
@@ -112,51 +120,77 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
             # Preserve Inkling's low-precision linear output followed by its fp32 final-logit softcap.
             logits = F.linear(flat_hidden[start:end], weight).float()
             logits.div_(softcap).tanh_()
+            tanh_values = logits.clone()
             logits.mul_(softcap)
 
             row_loss = _liger_cross_entropy_sum_inplace(logits, y)
             loss_sum.add_(row_loss.sum())
-            if not use_sum_reduction:
-                logits.div_(valid_count.clamp_min(1.0))
-            logits.masked_fill_(~mask[:, None], 0.0)
 
             row_entropy = torch.empty((end - start,), device=hidden.device, dtype=torch.float32)
             row_prediction = torch.empty((end - start,), device=hidden.device, dtype=torch.int32)
             mutated_gradient_metrics_kernel[(end - start,)](
-                logits, row_entropy, row_prediction, logits.shape[-1], BLOCK_V=METRIC_BLOCK_V, num_warps=4
+                logits,
+                y,
+                row_entropy,
+                row_prediction,
+                metric_divisor,
+                logits.shape[-1],
+                BLOCK_V=METRIC_BLOCK_V,
+                num_warps=4,
             )
             entropy_sum.add_((row_entropy * mask).sum())
             correct_sum.add_(((row_prediction == y) & mask).sum())
             count.add_(mask.sum())
 
-        ctx.save_for_backward(hidden, weight, labels)
+            # The CE kernel left sum-reduction dCE/dsoftcapped-logit in logits. Use that same buffer for dX before
+            # any metric-only normalization; tanh_values retains the softcap derivative from this first projection.
+            tanh_values.square_().neg_().add_(1.0)
+            logits.mul_(tanh_values)
+            logits.masked_fill_(~mask[:, None], 0.0)
+            logits.mul_(normalization_scale)
+            grad_hidden[start:end] = F.linear(logits.to(weight.dtype), weight.t()).to(hidden.dtype)
+
+        ctx.save_for_backward(hidden, weight, labels, grad_hidden.view_as(hidden), denominator)
         ctx.chunk_size = int(chunk_size)
         ctx.softcap = float(softcap)
         ctx.mark_non_differentiable(entropy_sum, correct_sum, count)
-        return loss_sum, entropy_sum, correct_sum, count
+        return loss_sum / denominator, entropy_sum, correct_sum, count
 
     @staticmethod
     def backward(ctx, grad_loss, grad_entropy, grad_correct, grad_count):
-        hidden, weight, labels = ctx.saved_tensors
+        hidden, weight, labels, precomputed_grad_hidden, denominator = ctx.saved_tensors
         if not ctx.needs_input_grad[0] or grad_loss is None:
             grad_hidden = torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None
-            return grad_hidden, None, None, None, None, None
+            return grad_hidden, None, None, None, None, None, None
+
+        # Keep differentiable replay for create_graph users. Otherwise the common unit-scale case returns the
+        # forward-precomputed, already-normalized dX without a backward projection. The scalar item() check is one
+        # per step, not one per chunk.
+        if not torch.is_grad_enabled() and float(grad_loss.detach().item()) == 1.0:
+            return precomputed_grad_hidden, None, None, None, None, None, None
 
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         flat_labels = labels.reshape(-1)
         grad_hidden = torch.empty_like(flat_hidden)
         for start in range(0, flat_hidden.shape[0], ctx.chunk_size):
             end = min(start + ctx.chunk_size, flat_hidden.shape[0])
-            y = flat_labels[start:end].contiguous()
+            y = flat_labels[start:end]
             mask = y != -100
+
+            # Pure PyTorch fallback retains the existing arbitrary-scale and higher-order behavior.
             logits = F.linear(flat_hidden[start:end], weight).float()
-            _liger_cross_entropy_sum_inplace(logits, y, softcap=ctx.softcap)
-            logits.masked_fill_(~mask[:, None], 0.0)
-            # Match the old ordering: external loss scaling, then BF16 conversion, then the hidden-gradient GEMM.
-            logits.mul_(grad_loss.float())
-            grad_logits = logits.to(weight.dtype)
+            tanh = torch.tanh(logits / ctx.softcap)
+            logits = tanh * ctx.softcap
+            grad_logits = torch.softmax(logits, dim=-1)
+            safe_y = y.masked_fill(~mask, 0)
+            grad_logits = grad_logits.scatter_add(1, safe_y[:, None], -mask.float()[:, None])
+            grad_logits.masked_fill_(~mask[:, None], 0.0)
+            grad_logits.mul_(1.0 - tanh.square())
+            # Match the old ordering: external loss scale, then BF16 cast, then hidden-gradient GEMM.
+            scaled_grad_loss = grad_loss.float() / denominator
+            grad_logits = (grad_logits * scaled_grad_loss).to(weight.dtype)
             grad_hidden[start:end] = F.linear(grad_logits, weight.t()).to(hidden.dtype)
-        return grad_hidden.view_as(hidden), None, None, None, None, None
+        return grad_hidden.view_as(hidden), None, None, None, None, None, None
 
 
 class _ChunkedFrozenHeadCE(torch.autograd.Function):
@@ -299,19 +333,26 @@ def chunked_frozen_head_cross_entropy(
             use_liger = False
     custom_function = _LigerChunkedFrozenHeadCE if use_liger else _ChunkedFrozenHeadCE
     if custom_function is _LigerChunkedFrozenHeadCE:
+        if reduction == "sum":
+            loss_denominator = 1.0
+        elif num_items_in_batch is not None:
+            loss_denominator = torch.as_tensor(num_items_in_batch, device=hidden.device, dtype=torch.float32)
+        else:
+            loss_denominator = None
         loss_sum, entropy_sum, correct_sum, count = custom_function.apply(
-            hidden, weight, labels, chunk_size, softcap, num_items_in_batch is not None
+            hidden, weight, labels, chunk_size, softcap, num_items_in_batch is not None, loss_denominator
         )
+        loss = loss_sum
     else:
         loss_sum, entropy_sum, correct_sum, count = custom_function.apply(
             hidden, weight, labels, chunk_size, softcap, metric_semantics, num_items_in_batch is not None
         )
-    if reduction == "sum":
-        loss = loss_sum
-    elif num_items_in_batch is not None:
-        denominator = torch.as_tensor(num_items_in_batch, device=loss_sum.device, dtype=loss_sum.dtype)
-        loss = loss_sum / denominator
-    else:
-        loss = loss_sum / count
+        if reduction == "sum":
+            loss = loss_sum
+        elif num_items_in_batch is not None:
+            denominator = torch.as_tensor(num_items_in_batch, device=loss_sum.device, dtype=loss_sum.dtype)
+            loss = loss_sum / denominator
+        else:
+            loss = loss_sum / count
     metrics_denominator = count.clamp_min(1.0)
     return loss, entropy_sum / metrics_denominator, correct_sum / metrics_denominator
