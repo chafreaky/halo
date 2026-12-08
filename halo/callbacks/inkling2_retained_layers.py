@@ -354,7 +354,8 @@ class InklingRetainedLayersCallback(TrainerCallback):
             if self.phase != "measure" and torch.cuda.memory_reserved() > self.limit:
                 self._back_off()
                 return original(function, *inputs, **kwargs)
-            if _layer_state(layer) is None:
+            # Retained calls snapshot the layer immediately before recording the tape.
+            if self.phase != "retain" and _layer_state(layer) is None:
                 self.costs[index] = 0
                 return original(function, *inputs, **kwargs)
             frame = _Frame()
