@@ -92,6 +92,168 @@ def _swiglu_quant_fp8_fwd_kernel(
 
 
 @triton.jit
+def _encode_e2m1_nibble(v):
+    s = tl.where(v < 0.0, 8, 0)
+    a = tl.abs(v)
+    return (
+        s
+        | tl.where(
+            a < 0.25,
+            0,
+            tl.where(
+                a < 0.75,
+                1,
+                tl.where(
+                    a < 1.25,
+                    2,
+                    tl.where(
+                        a < 1.75,
+                        3,
+                        tl.where(a < 2.50, 4, tl.where(a < 3.50, 5, tl.where(a < 5.00, 6, 7))),
+                    ),
+                ),
+            ),
+        )
+    ).to(tl.uint8)
+
+
+@triton.jit
+def _decode_e2m1_nibble(code):
+    m = code & 7
+    mag = tl.where(
+        m < 4,
+        m.to(tl.float32) * 0.5,
+        tl.where(m == 4, 2.0, tl.where(m == 5, 3.0, tl.where(m == 6, 4.0, 6.0))),
+    )
+    return tl.where((code & 8) != 0, -mag, mag)
+
+
+@triton.jit
+def _unpermute_bwd_quant_mxfp4_kernel(
+    grad_out_ptr,
+    exp_q_ptr,
+    exp_s_ptr,
+    weight_ptr,
+    tok_idx_ptr,
+    dexp_q_ptr,
+    dexp_s_ptr,
+    dweight_ptr,
+    H: tl.constexpr,
+    grad_out_stride,
+    WEIGHT_GRAD: tl.constexpr,
+    G_CHUNK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tok = tl.load(tok_idx_ptr + row).to(tl.int64)
+    w = tl.load(weight_ptr + row).to(tl.float32)
+    h_groups: tl.constexpr = H // 32
+    pair_idx = tl.arange(0, 16)
+    dot_acc = 0.0
+
+    for g0 in range(0, h_groups, G_CHUNK):
+        offs_b = g0 + tl.arange(0, G_CHUNK)
+        b_mask = offs_b < h_groups
+        k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
+        k_odd = k_even + 1
+
+        ge_raw = tl.load(grad_out_ptr + tok * grad_out_stride + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
+        go_raw = tl.load(grad_out_ptr + tok * grad_out_stride + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
+
+        xe = ge_raw * w
+        xo = go_raw * w
+        amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+        scaled_max = tl.maximum(amax / 6.0, 1e-30)
+        exp_i = tl.clamp(tl.math.ceil(tl.math.log2(scaled_max)) + 127.0, 1.0, 254.0).to(tl.int32)
+        inv_scale = ((254 - exp_i) << 23).to(tl.float32, bitcast=True)
+        packed = _encode_e2m1_nibble(xe * inv_scale[:, None]) | (_encode_e2m1_nibble(xo * inv_scale[:, None]) << 4)
+        out_k = offs_b[:, None] * 16 + pair_idx[None, :]
+        tl.store(dexp_q_ptr + row * (H // 2) + out_k, packed, mask=b_mask[:, None])
+        tl.store(dexp_s_ptr + row * h_groups + offs_b, exp_i.to(tl.uint8), mask=b_mask)
+
+        if WEIGHT_GRAD:
+            ep = tl.load(exp_q_ptr + row * (H // 2) + out_k, mask=b_mask[:, None], other=0).to(tl.int32)
+            es_i = tl.load(exp_s_ptr + row * h_groups + offs_b, mask=b_mask, other=0).to(tl.int32)
+            es = (es_i << 23).to(tl.float32, bitcast=True)
+            ye = _decode_e2m1_nibble(ep & 15) * es[:, None]
+            yo = _decode_e2m1_nibble((ep >> 4) & 15) * es[:, None]
+            dot_acc += tl.sum(tl.where(b_mask[:, None], ge_raw * ye + go_raw * yo, 0.0))
+
+    if WEIGHT_GRAD:
+        tl.store(dweight_ptr + row, dot_acc)
+
+
+@triton.jit
+def _swiglu_bwd_fp8_to_mxfp4_kernel(
+    gu_q_ptr,
+    gu_s_ptr,
+    dy_ptr,
+    dgu_q_ptr,
+    dgu_s_ptr,
+    W: tl.constexpr,
+    gate_cap,
+    up_cap,
+    inv_gate,
+    inv_up,
+    G_CHUNK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    w_groups: tl.constexpr = W // 32
+    pair_idx = tl.arange(0, 16)
+    gu_s = tl.load(gu_s_ptr + row).to(tl.float32)
+    base_in = row * (2 * W)
+    base_q = row * W
+    base_s = row * (2 * w_groups)
+
+    for g0 in range(0, w_groups, G_CHUNK):
+        offs_b = g0 + tl.arange(0, G_CHUNK)
+        b_mask = offs_b < w_groups
+        k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
+        k_odd = k_even + 1
+
+        ge = tl.load(gu_q_ptr + base_in + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32) * gu_s
+        go = tl.load(gu_q_ptr + base_in + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32) * gu_s
+        ue = tl.load(gu_q_ptr + base_in + W + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32) * gu_s
+        uo = tl.load(gu_q_ptr + base_in + W + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32) * gu_s
+        dye = tl.load(dy_ptr + row * W + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
+        dyo = tl.load(dy_ptr + row * W + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
+
+        tge = tanh(ge * inv_gate)
+        tgo = tanh(go * inv_gate)
+        tue = tanh(ue * inv_up)
+        tuo = tanh(uo * inv_up)
+        sige = tl.div_rn(1.0, 1.0 + exp(-ge))
+        sigo = tl.div_rn(1.0, 1.0 + exp(-go))
+
+        gate_cape = tge * gate_cap
+        gate_capo = tgo * gate_cap
+        up_cape = tue * up_cap
+        up_capo = tuo * up_cap
+
+        dge = dye * up_cape * ((1.0 - tge * tge) * sige + gate_cape * sige * (1.0 - sige))
+        dgo = dyo * up_capo * ((1.0 - tgo * tgo) * sigo + gate_capo * sigo * (1.0 - sigo))
+        due = dye * (gate_cape * sige) * (1.0 - tue * tue)
+        duo = dyo * (gate_capo * sigo) * (1.0 - tuo * tuo)
+
+        # Quantize dg block-32
+        amax_g = tl.maximum(tl.max(tl.abs(dge), axis=1), tl.max(tl.abs(dgo), axis=1))
+        exp_g = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_g / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
+        inv_sg = ((254 - exp_g) << 23).to(tl.float32, bitcast=True)
+        pk_g = _encode_e2m1_nibble(dge * inv_sg[:, None]) | (_encode_e2m1_nibble(dgo * inv_sg[:, None]) << 4)
+
+        # Quantize du block-32
+        amax_u = tl.maximum(tl.max(tl.abs(due), axis=1), tl.max(tl.abs(duo), axis=1))
+        exp_u = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_u / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
+        inv_su = ((254 - exp_u) << 23).to(tl.float32, bitcast=True)
+        pk_u = _encode_e2m1_nibble(due * inv_su[:, None]) | (_encode_e2m1_nibble(duo * inv_su[:, None]) << 4)
+
+        out_k = offs_b[:, None] * 16 + pair_idx[None, :]
+        tl.store(dgu_q_ptr + base_q + out_k, pk_g, mask=b_mask[:, None])
+        tl.store(dgu_q_ptr + base_q + (W // 2) + out_k, pk_u, mask=b_mask[:, None])
+        tl.store(dgu_s_ptr + base_s + offs_b, exp_g.to(tl.uint8), mask=b_mask)
+        tl.store(dgu_s_ptr + base_s + w_groups + offs_b, exp_u.to(tl.uint8), mask=b_mask)
+
+
+@triton.jit
 def _unpermute_bwd_quant_fp8_kernel(
     grad_out_ptr,
     exp_q_ptr,
@@ -237,11 +399,20 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
         expert_out = run_grouped_mm_fp8_prequant(sw_q, sw_s, down_w, down_ws, offs_i32, out_dtype=output_dtype)
         del sw_q, sw_s
 
-        # 5. Weighted unpermute -> out [N, H] + save expert_out in FP8 if weight_grad needed
+        # 5. Weighted unpermute -> out [N, H] + save expert_out (MXFP4 if MXFP4-bwd active, else FP8)
         out = gather_reduce_rows(expert_out, inv_map_c, weights_c)
         weight_grad = ctx.needs_input_grad[1]
+        use_mxfp4_bwd = (
+            getattr(down_w, "_halo_mxfp4_bwd_q", None) is not None
+            and getattr(gate_up_w, "_halo_mxfp4_bwd_q", None) is not None
+        )
         if weight_grad:
-            exp_q, exp_s = quant_row_fp8(expert_out)
+            if use_mxfp4_bwd:
+                from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
+
+                exp_q, exp_s = quant_mxfp4(expert_out)
+            else:
+                exp_q, exp_s = quant_row_fp8(expert_out)
         else:
             exp_q, exp_s = None, None
         del expert_out
@@ -250,6 +421,7 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
             gu_q, gu_s, exp_q, exp_s, weights_c, tok_idx_c, inv_map_c, offs_i32, gate_up_w, gate_up_ws, down_w, down_ws
         )
         ctx.weight_grad = weight_grad
+        ctx.use_mxfp4_bwd = use_mxfp4_bwd
         ctx.caps = caps
         ctx.output_dtype = output_dtype
         ctx.in_weight_dtype = sorted_weights.dtype
@@ -266,82 +438,120 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
         n_sorted = tok_idx_c.shape[0]
         H = grad_out_c.shape[-1]
         W = down_w.shape[1]
+        caps = ctx.caps
 
-        # 1. Fused unpermute backward + FP8 d_expert quant
-        dexp_q = torch.empty((n_sorted, H), device=grad_out.device, dtype=_FP8_DTYPE)
-        dexp_s = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32)
-        dweight = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32) if ctx.weight_grad else dexp_s
-        bh = triton.next_power_of_2(H)
-        _unpermute_bwd_quant_fp8_kernel[(n_sorted,)](
-            grad_out_c,
-            exp_q if ctx.weight_grad else dexp_q,
-            exp_s if ctx.weight_grad else dexp_s,
-            weights_c,
-            tok_idx_c,
-            dexp_q,
-            dexp_s,
-            dweight,
-            H=H,
-            grad_out_stride=grad_out_c.stride(0),
-            WEIGHT_GRAD=ctx.weight_grad,
-            BLOCK_H=bh,
-            num_warps=(8 if bh >= 4096 else 4),
-        )
+        if ctx.use_mxfp4_bwd:
+            from halo.kernels.grouped_mm_mxfp4_sm120 import run_grouped_mm_mxfp4_prequant  # noqa: PLC0415
 
-        # 2. down_proj backward (MXFP4 or NT TMA FP8) -> d_swiglu [M, W]
-        down_bwd_q = getattr(down_w, "_halo_mxfp4_bwd_q", None)
-        if down_bwd_q is not None:
-            from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4, run_grouped_mm_mxfp4_prequant  # noqa: PLC0415
-
-            dexp_bf16 = (dexp_q.to(torch.float32) * dexp_s[:, None]).to(torch.bfloat16)
-            del dexp_q, dexp_s
-            dm_q, dm_s = quant_mxfp4(dexp_bf16)
-            del dexp_bf16
-            d_swiglu = run_grouped_mm_mxfp4_prequant(
-                dm_q, dm_s, down_bwd_q, getattr(down_w, "_halo_mxfp4_bwd_s"), offs_i32, out_dtype=ctx.output_dtype
+            # 1. Fused unpermute backward + direct MXFP4 d_expert quant (reads MXFP4 expert_out!)
+            dexp_q = torch.empty((n_sorted, H // 2), device=grad_out.device, dtype=torch.uint8)
+            dexp_s = torch.empty((n_sorted, H // 32), device=grad_out.device, dtype=torch.uint8)
+            dweight = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32) if ctx.weight_grad else dexp_q
+            _unpermute_bwd_quant_mxfp4_kernel[(n_sorted,)](
+                grad_out_c,
+                exp_q if ctx.weight_grad else dexp_q,
+                exp_s if ctx.weight_grad else dexp_s,
+                weights_c,
+                tok_idx_c,
+                dexp_q,
+                dexp_s,
+                dweight,
+                H=H,
+                grad_out_stride=grad_out_c.stride(0),
+                WEIGHT_GRAD=ctx.weight_grad,
+                G_CHUNK=16,
+                num_warps=4,
             )
-            del dm_q, dm_s
+
+            # 2. down_proj backward (TMA MXFP4, 1,096 TF/s) -> d_swiglu [M, W]
+            d_swiglu = run_grouped_mm_mxfp4_prequant(
+                dexp_q,
+                dexp_s,
+                getattr(down_w, "_halo_mxfp4_bwd_q"),
+                getattr(down_w, "_halo_mxfp4_bwd_s"),
+                offs_i32,
+                out_dtype=ctx.output_dtype,
+            )
+            del dexp_q, dexp_s
+
+            # 3. Fused SwiGLU backward (from FP8 gate_up) -> direct MXFP4 d_gate_up [M, W]
+            dgu_q = torch.empty((n_sorted, W), device=grad_out.device, dtype=torch.uint8)
+            dgu_s = torch.empty((n_sorted, (2 * W) // 32), device=grad_out.device, dtype=torch.uint8)
+            _swiglu_bwd_fp8_to_mxfp4_kernel[(n_sorted,)](
+                gu_q,
+                gu_s,
+                d_swiglu,
+                dgu_q,
+                dgu_s,
+                W=W,
+                gate_cap=caps[0],
+                up_cap=caps[1],
+                inv_gate=1.0 / caps[0],
+                inv_up=1.0 / caps[1],
+                G_CHUNK=8,
+                num_warps=4,
+            )
+            del d_swiglu
+
+            # 4. gate_up_proj backward (TMA MXFP4, 1,096 TF/s) -> d_sorted [M, H]
+            d_sorted = run_grouped_mm_mxfp4_prequant(
+                dgu_q,
+                dgu_s,
+                getattr(gate_up_w, "_halo_mxfp4_bwd_q"),
+                getattr(gate_up_w, "_halo_mxfp4_bwd_s"),
+                offs_i32,
+                out_dtype=ctx.output_dtype,
+            )
+            del dgu_q, dgu_s
         else:
+            # 1. Fused unpermute backward + FP8 d_expert quant
+            dexp_q = torch.empty((n_sorted, H), device=grad_out.device, dtype=_FP8_DTYPE)
+            dexp_s = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32)
+            dweight = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32) if ctx.weight_grad else dexp_s
+            bh = triton.next_power_of_2(H)
+            _unpermute_bwd_quant_fp8_kernel[(n_sorted,)](
+                grad_out_c,
+                exp_q if ctx.weight_grad else dexp_q,
+                exp_s if ctx.weight_grad else dexp_s,
+                weights_c,
+                tok_idx_c,
+                dexp_q,
+                dexp_s,
+                dweight,
+                H=H,
+                grad_out_stride=grad_out_c.stride(0),
+                WEIGHT_GRAD=ctx.weight_grad,
+                BLOCK_H=bh,
+                num_warps=(8 if bh >= 4096 else 4),
+            )
+
+            # 2. down_proj backward (NT TMA FP8) -> d_swiglu [M, W]
             d_swiglu = run_grouped_mm_fp8_prequant(
                 dexp_q, dexp_s, down_w.transpose(-2, -1), down_ws, offs_i32, out_dtype=ctx.output_dtype
             )
             del dexp_q, dexp_s
 
-        # 3. Fused SwiGLU backward (from FP8 gate_up) -> FP8 d_gate_up [M, 2W]
-        dgu_q = torch.empty((n_sorted, 2 * W), device=grad_out.device, dtype=_FP8_DTYPE)
-        dgu_s = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32)
-        bw = triton.next_power_of_2(W)
-        caps = ctx.caps
-        _swiglu_bwd_fp8_to_fp8_kernel[(n_sorted,)](
-            gu_q,
-            gu_s,
-            d_swiglu,
-            dgu_q,
-            dgu_s,
-            W=W,
-            gate_cap=caps[0],
-            up_cap=caps[1],
-            inv_gate=1.0 / caps[0],
-            inv_up=1.0 / caps[1],
-            BLOCK_W=bw,
-            num_warps=(8 if bw >= 4096 else 4),
-        )
-        del d_swiglu
-
-        # 4. gate_up_proj backward (MXFP4 or NT TMA FP8) -> d_sorted [M, H]
-        gu_bwd_q = getattr(gate_up_w, "_halo_mxfp4_bwd_q", None)
-        if gu_bwd_q is not None:
-            from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4, run_grouped_mm_mxfp4_prequant  # noqa: PLC0415
-
-            dgu_bf16 = (dgu_q.to(torch.float32) * dgu_s[:, None]).to(torch.bfloat16)
-            del dgu_q, dgu_s
-            gm_q, gm_s = quant_mxfp4(dgu_bf16)
-            del dgu_bf16
-            d_sorted = run_grouped_mm_mxfp4_prequant(
-                gm_q, gm_s, gu_bwd_q, getattr(gate_up_w, "_halo_mxfp4_bwd_s"), offs_i32, out_dtype=ctx.output_dtype
+            # 3. Fused SwiGLU backward (from FP8 gate_up) -> FP8 d_gate_up [M, 2W]
+            dgu_q = torch.empty((n_sorted, 2 * W), device=grad_out.device, dtype=_FP8_DTYPE)
+            dgu_s = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32)
+            bw = triton.next_power_of_2(W)
+            _swiglu_bwd_fp8_to_fp8_kernel[(n_sorted,)](
+                gu_q,
+                gu_s,
+                d_swiglu,
+                dgu_q,
+                dgu_s,
+                W=W,
+                gate_cap=caps[0],
+                up_cap=caps[1],
+                inv_gate=1.0 / caps[0],
+                inv_up=1.0 / caps[1],
+                BLOCK_W=bw,
+                num_warps=(8 if bw >= 4096 else 4),
             )
-            del gm_q, gm_s
-        else:
+            del d_swiglu
+
+            # 4. gate_up_proj backward (NT TMA FP8) -> d_sorted [M, H]
             d_sorted = run_grouped_mm_fp8_prequant(
                 dgu_q, dgu_s, gate_up_w.transpose(-2, -1), gate_up_ws, offs_i32, out_dtype=ctx.output_dtype
             )
