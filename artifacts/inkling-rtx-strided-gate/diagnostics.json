@@ -1,0 +1,58 @@
+{
+  "run_id": "rtx-stride-gate-profile-01",
+  "classification": "Unpaired single-run diagnostics, stock from separate prior launches",
+  "points": {
+    "1024x8": {
+      "rate": 2682.138718099925,
+      "allocated_gib": 57.19055366516113,
+      "stock_median_rate": 1591.4301569659406,
+      "diagnostic_checks_against_archived_stock": {
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "step1_loss": {
+          "head": [
+            0.8451260328292847
+          ],
+          "band": [
+            0.8392872601747513,
+            0.8562425583600998
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        }
+      },
+      "profile": {
+        "wall_ms": [
+          3068.41175,
+          3071.7662373046874
+        ],
+        "gpu_busy_fraction": [
+          0.9766344023372799,
+          0.9762478432257895
+        ],
+        "grouped_gemm_fraction": 0.16761767680023587,
+        "flexattention_fraction": 0.09689841940757496,
+        "lora_A_B_forward_and_replay_fraction": 0.004234276644976187,
+        "sha256": "99f8aa8ba6930c1862ca05f4c3a0f7dedee0c2f8a60276f0d8659d884a0a2a5e"
+      }
+    }
+  }
+}
