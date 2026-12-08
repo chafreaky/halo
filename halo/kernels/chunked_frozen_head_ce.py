@@ -154,14 +154,15 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
             y = flat_labels[start:end].contiguous()
             mask = y != -100
             # Preserve Inkling's low-precision linear output followed by its fp32 final-logit softcap.
-            if is_fp8_weight and m_chunk % 16 == 0:
-                h_fp8, h_s = quant_row_fp8(flat_hidden[start:end])
+            if is_fp8_weight:
+                h_chunk = flat_hidden[start:end]
+                pad_m = (16 - (m_chunk % 16)) % 16
+                if pad_m:
+                    h_chunk = F.pad(h_chunk, (0, 0, 0, pad_m))
+                h_fp8, h_s = quant_row_fp8(h_chunk)
                 logits_bf16 = torch._scaled_mm(
                     h_fp8, w_fp8_pad.t(), scale_a=h_s.unsqueeze(1), scale_b=w_scale_out, out_dtype=torch.bfloat16
-                )
-            elif is_fp8_weight:
-                w_bf16 = w_fp8_pad[:vocab].to(torch.bfloat16) * w_scale_out[:, :vocab].t().to(torch.bfloat16)
-                logits_bf16 = F.linear(flat_hidden[start:end], w_bf16)
+                )[:m_chunk]
             else:
                 logits_bf16 = F.linear(flat_hidden[start:end], weight)
             logits = logits_buf[:m_chunk]
@@ -208,18 +209,20 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
                 logits.mul_(tanh_f)
                 logits.masked_fill_(~mask[:, None], 0.0)
                 logits.mul_(normalization_scale)
-            if is_fp8_weight and m_chunk % 16 == 0:
-                dl_fp8 = dl_fp8_buf[:m_chunk]
-                dl_s = dl_s_buf[:m_chunk]
+            if is_fp8_weight:
+                pad_m = (16 - (m_chunk % 16)) % 16
+                m_pad = m_chunk + pad_m
+                dl_fp8 = dl_fp8_buf[:m_pad]
+                dl_s = dl_s_buf[:m_pad]
                 quant_row_fp8_pad_kernel[(m_chunk,)](
                     logits, dl_fp8, dl_s, vocab=vocab, vocab_pad=vocab_pad, BLOCK_V=4096, num_warps=8
                 )
+                if pad_m:
+                    dl_fp8[m_chunk:m_pad].zero_()
+                    dl_s[m_chunk:m_pad].fill_(1.0)
                 grad_hidden[start:end] = torch._scaled_mm(
                     dl_fp8, w_fp8_t.t(), scale_a=dl_s.unsqueeze(1), scale_b=w_scale_in, out_dtype=torch.bfloat16
-                ).to(hidden.dtype)
-            elif is_fp8_weight:
-                w_bf16 = w_fp8_pad[:vocab].to(torch.bfloat16) * w_scale_out[:, :vocab].t().to(torch.bfloat16)
-                grad_hidden[start:end] = F.linear(logits.to(torch.bfloat16), w_bf16.t()).to(hidden.dtype)
+                )[:m_chunk].to(hidden.dtype)
             else:
                 grad_hidden[start:end] = F.linear(logits.to(weight.dtype), weight.t()).to(hidden.dtype)
 
