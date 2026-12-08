@@ -364,6 +364,10 @@ class EPExpertComputeMixin:
             )
 
             if FUSE_FP8_EXPERTS:
+                if getattr(weight, "_halo_mxfp4_fwd_q", None) is not None:
+                    from halo.kernels.grouped_mm_mxfp4_sm120 import grouped_mm_mxfp4_sm120  # noqa: PLC0415
+
+                    return grouped_mm_mxfp4_sm120(x.to(out_dtype), weight, offs)
                 scales = maybe_quantize_frozen_expert_param(weight)
                 if scales is not None:
                     return grouped_mm_fp8_sm120(x.to(out_dtype), weight, scales, offs)

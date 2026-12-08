@@ -29,6 +29,37 @@ _FP8_DTYPE = torch.float8_e4m3fn
 
 
 @triton.jit
+def _gather_quant_mxfp4_kernel(
+    tokens_ptr,
+    idx_ptr,
+    q_ptr,
+    s_ptr,
+    H: tl.constexpr,
+    tok_stride_m,
+    G_CHUNK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tok = tl.load(idx_ptr + row).to(tl.int64)
+    h_groups: tl.constexpr = H // 32
+    pair_idx = tl.arange(0, 16)
+    tok_base = tok * tok_stride_m
+    for g0 in range(0, h_groups, G_CHUNK):
+        offs_b = g0 + tl.arange(0, G_CHUNK)
+        b_mask = offs_b < h_groups
+        k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
+        k_odd = k_even + 1
+        xe = tl.load(tokens_ptr + tok_base + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
+        xo = tl.load(tokens_ptr + tok_base + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+        exp_i = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
+        inv_s = ((254 - exp_i) << 23).to(tl.float32, bitcast=True)
+        packed = _pack_e2m1x2_ptx(xe * inv_s[:, None], xo * inv_s[:, None])
+        out_k = offs_b[:, None] * 16 + pair_idx[None, :]
+        tl.store(q_ptr + row * (H // 2) + out_k, packed, mask=b_mask[:, None])
+        tl.store(s_ptr + row * h_groups + offs_b, exp_i.to(tl.uint8), mask=b_mask)
+
+
+@triton.jit
 def _gather_quant_fp8_kernel(
     tokens_ptr,
     idx_ptr,
@@ -487,17 +518,29 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
             return out
         ctx.empty = False
 
-        # 1. Fused gather + FP8 quant -> sorted_fp8 [M, H]
-        sorted_q = torch.empty((n_sorted, H), device=tokens.device, dtype=_FP8_DTYPE)
-        sorted_s = torch.empty((n_sorted,), device=tokens.device, dtype=torch.float32)
-        bh = triton.next_power_of_2(H)
-        _gather_quant_fp8_kernel[(n_sorted,)](
-            tokens_c, tok_idx_c, sorted_q, sorted_s, H=H, tok_stride_m=tokens_c.stride(0), BLOCK_H=bh, num_warps=(8 if bh >= 4096 else 4)
-        )
+        # 1 & 2. Fused gather + quant + gate_up Grouped GEMM (MXFP4 or FP8) -> gate_up [M, 2W]
+        gu_fwd_q = getattr(gate_up_w, "_halo_mxfp4_fwd_q", None)
+        if gu_fwd_q is not None:
+            from halo.kernels.grouped_mm_mxfp4_sm120 import run_grouped_mm_mxfp4_prequant  # noqa: PLC0415
 
-        # 2. gate_up TMA FP8 Grouped GEMM -> gate_up [M, 2W]
-        gate_up = run_grouped_mm_fp8_prequant(sorted_q, sorted_s, gate_up_w, gate_up_ws, offs_i32, out_dtype=output_dtype)
-        del sorted_q, sorted_s
+            sorted_q = torch.empty((n_sorted, H // 2), device=tokens.device, dtype=torch.uint8)
+            sorted_s = torch.empty((n_sorted, H // 32), device=tokens.device, dtype=torch.uint8)
+            _gather_quant_mxfp4_kernel[(n_sorted,)](
+                tokens_c, tok_idx_c, sorted_q, sorted_s, H=H, tok_stride_m=tokens_c.stride(0), G_CHUNK=16, num_warps=4
+            )
+            gate_up = run_grouped_mm_mxfp4_prequant(
+                sorted_q, sorted_s, gu_fwd_q, getattr(gate_up_w, "_halo_mxfp4_fwd_s"), offs_i32, out_dtype=output_dtype
+            )
+            del sorted_q, sorted_s
+        else:
+            sorted_q = torch.empty((n_sorted, H), device=tokens.device, dtype=_FP8_DTYPE)
+            sorted_s = torch.empty((n_sorted,), device=tokens.device, dtype=torch.float32)
+            bh = triton.next_power_of_2(H)
+            _gather_quant_fp8_kernel[(n_sorted,)](
+                tokens_c, tok_idx_c, sorted_q, sorted_s, H=H, tok_stride_m=tokens_c.stride(0), BLOCK_H=bh, num_warps=(8 if bh >= 4096 else 4)
+            )
+            gate_up = run_grouped_mm_fp8_prequant(sorted_q, sorted_s, gate_up_w, gate_up_ws, offs_i32, out_dtype=output_dtype)
+            del sorted_q, sorted_s
 
         # 3. Fused SoftcappedSwiGLU -> swiglu_fp8 [M, W] + saved gate_up (MXFP4 if MXFP4-bwd active, else FP8)
         use_mxfp4_bwd = (
