@@ -158,19 +158,76 @@ def test_execution_gate_requires_plain_frozen_head_and_loss_only_inputs():
     assert not trainer._use_chunked_frozen_inkling_head(Inkling2LoopForCausalLM(train_head=True), inputs, False)
 
 
-def test_instance_forward_is_opted_in_only_for_the_supported_training_shape():
+def test_instance_dispatch_preserves_ordinary_forward_and_is_idempotent():
     trainer = _eligible_trainer()
     model = Inkling2LoopForCausalLM()
     model.train()
-    model.forward = lambda **kwargs: None
+    calls = []
+
+    def original_forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        past_key_values=None,
+        **kwargs,
+    ):
+        calls.append(kwargs.copy())
+        calls.append(
+            {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+                "inputs_embeds": inputs_embeds,
+                "labels": labels,
+                "use_cache": use_cache,
+                "past_key_values": past_key_values,
+            }
+        )
+        return "original"
+
+    model.forward = types.MethodType(original_forward, model)
+    original_signature = inspect.signature(model.forward)
     inputs = {
         "input_ids": _CudaMarkedTensor(),
         "labels": torch.ones(1, 4, dtype=torch.long),
-        "skip_logits": True,
     }
-    assert trainer._install_inkling_chunked_forward(model, inputs, return_outputs=False)
-    assert "_halo_chunked_frozen_head_ce" in inspect.signature(model.forward).parameters
-    assert not trainer._install_inkling_chunked_forward(model, inputs | {"pixel_values": torch.zeros(1)}, False)
+    assert trainer._use_chunked_frozen_inkling_head(model, inputs, return_outputs=False)
+    assert trainer._install_inkling_chunked_forward(model)
+    assert trainer._install_inkling_chunked_forward(model)
+    assert inspect.signature(model.forward) == original_signature
+    ids = torch.ones(1, 2, dtype=torch.long)
+    attention = torch.ones_like(ids)
+    assert model.forward(
+        input_ids=ids, attention_mask=attention, use_cache=True, past_key_values="cache", pixel_values="images"
+    ) == "original"
+    assert len(calls) == 2
+    assert calls[0] == {"pixel_values": "images"}
+    assert calls[1]["input_ids"] is ids
+    assert calls[1]["attention_mask"] is attention
+    assert calls[1]["use_cache"] is True
+    assert calls[1]["past_key_values"] == "cache"
+
+    explicitly_disabled = inputs | {"skip_logits": False}
+    assert not trainer._use_chunked_frozen_inkling_head(model, explicitly_disabled, return_outputs=False)
+    assert model.forward(skip_logits=False, pixel_values="images") == "original"
+    assert calls[-2]["skip_logits"] is False
+
+
+def test_unrelated_model_does_not_get_a_dispatcher():
+    trainer = _eligible_trainer()
+    model = torch.nn.Linear(4, 4)
+    forward = model.forward
+    inputs = {
+        "input_ids": _CudaMarkedTensor(),
+        "labels": torch.ones(1, 4, dtype=torch.long),
+    }
+    assert not trainer._use_chunked_frozen_inkling_head(model, inputs, return_outputs=False)
+    assert model.forward == forward
+    assert not hasattr(model, "_halo_chunked_forward_dispatch")
 
 
 if __name__ == "__main__":

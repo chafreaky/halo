@@ -173,11 +173,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            installed_chunked_forward = self._install_inkling_chunked_forward(model, inputs, return_outputs)
+            use_chunked_head = self._use_chunked_frozen_inkling_head(model, inputs, return_outputs)
+            installed_chunked_forward = use_chunked_head and self._install_inkling_chunked_forward(model)
+            use_chunked_head = use_chunked_head and installed_chunked_forward
             if installed_chunked_forward:
                 inputs.setdefault("skip_logits", True)
                 inputs.setdefault("return_token_accuracy", True)
-            use_chunked_head = self._use_chunked_frozen_inkling_head(model, inputs, return_outputs)
             if use_chunked_head:
                 inputs["_halo_chunked_frozen_head_ce"] = True
             elif self._is_inkling_loop_softcapped(model) and inputs.get("skip_logits") is True:
@@ -228,7 +229,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             or not torch.is_tensor(inputs.get("input_ids"))
             or inputs["labels"].ndim != 2
             or inputs["labels"].shape != inputs["input_ids"].shape
-            or inputs.get("skip_logits") is not True
+            or inputs.get("skip_logits", True) is not True
             or inputs.get("use_token_scaling", False)
             or inputs.get("output_router_logits", False)
             or set(inputs)
@@ -248,7 +249,6 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             base = base_transformers_model(model)
             head = base.get_output_embeddings()
             transform = resolve_head_transform_spec(type(base)).transform(base.config)
-            forward_parameters = inspect.signature(base.forward).parameters
         except (AttributeError, TypeError, ValueError):
             return False
         config = getattr(base, "config", None)
@@ -274,77 +274,41 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return False
         if not any(parameter.requires_grad and parameter is not head.weight for parameter in base.parameters()):
             return False
-        if "_halo_chunked_frozen_head_ce" not in forward_parameters:
-            return False
         if getattr(config, "output_router_logits", False):
             return False
         # Instrumented/custom model hooks can inspect or replace the logits, so
         # leave those execution paths on the stock forward.
         return not self._has_unsupported_model_hooks(base)
 
-    def _install_inkling_chunked_forward(self, model, inputs, return_outputs: bool) -> bool:
-        """Add an opt-in forward on this model instance only when Liger CE is installed."""
+    def _install_inkling_chunked_forward(self, model) -> bool:
+        """Install one instance-local dispatcher that leaves ordinary forward calls untouched."""
         try:
             base = base_transformers_model(model)
-            config = base.config
-            applied_liger = getattr(config, "_halo_liger_applied_config", None) or {}
-            if (
-                return_outputs
-                or not model.training
-                or self.parallelism_config.is_cp_mode
-                or self._pp_runner is not None
-                or self.get_tp_size() != 1
-                or self.aux_loss_enabled
-                or self.label_smoother is not None
-                or self.compute_loss_func is not None
-                or getattr(self.args, "loss_type", "nll") != "nll"
-                or getattr(self.args, "label_smoothing_factor", 0.0) != 0.0
-                or inputs.get("labels") is None
-                or inputs.get("input_ids") is None
-                or not torch.is_tensor(inputs.get("labels"))
-                or not torch.is_tensor(inputs.get("input_ids"))
-                or inputs["labels"].ndim != 2
-                or inputs["labels"].shape != inputs["input_ids"].shape
-                or inputs["input_ids"].device.type != "cuda"
-                or inputs.get("output_router_logits", False)
-                or set(inputs)
-                - {
-                    "input_ids",
-                    "attention_mask",
-                    "position_ids",
-                    "labels",
-                    "use_cache",
-                    "skip_logits",
-                    "return_token_accuracy",
-                    "use_token_scaling",
-                }
-                or getattr(config, "model_type", None) not in {"inkling2_loop", "inkling2_loop_text"}
-                or applied_liger.get("cross_entropy") is not True
-                or applied_liger.get("fused_linear_cross_entropy")
-                or getattr(base, "loss_function", None) is not ForCausalLMLoss
-            ):
-                return False
-            head = base.get_output_embeddings()
-            transform = resolve_head_transform_spec(type(base)).transform(config)
-            if (
-                not isinstance(head, torch.nn.Linear)
-                or type(head).forward is not torch.nn.Linear.forward
-                or head.weight.requires_grad
-                or head.bias is not None
-                or transform.hidden_scale is not None
-                or transform.logit_scale is not None
-                or transform.softcap is None
-                or transform.vocab_size != head.out_features
-                or getattr(config, "output_router_logits", False)
-                or self._has_unsupported_model_hooks(base)
-                or not any(parameter.requires_grad and parameter is not head.weight for parameter in base.parameters())
-            ):
-                return False
-            if "_halo_chunked_frozen_head_ce" in inspect.signature(base.forward).parameters:
+            if getattr(base, "_halo_chunked_forward_dispatch", None) is not None:
                 return True
             from halo.model_loading.liger.cross_entropy import build_lce_forward  # noqa: PLC0415
 
-            base.forward = MethodType(build_lce_forward(), base)
+            original_forward = base.forward
+            chunked_forward = MethodType(build_lce_forward(), base)
+
+            def dispatch_forward(self, *args, **kwargs):
+                if kwargs.get("_halo_chunked_frozen_head_ce") is True:
+                    return chunked_forward(*args, **kwargs)
+                if "_halo_chunked_frozen_head_ce" in kwargs:
+                    kwargs = dict(kwargs)
+                    kwargs.pop("_halo_chunked_frozen_head_ce")
+                return original_forward(*args, **kwargs)
+
+            dispatch_forward.__wrapped__ = original_forward
+            original_signature = inspect.signature(original_forward)
+            dispatch_forward.__signature__ = original_signature.replace(
+                parameters=(
+                    inspect.Parameter("self", inspect.Parameter.POSITIONAL_ONLY),
+                    *original_signature.parameters.values(),
+                )
+            )
+            base.forward = MethodType(dispatch_forward, base)
+            base._halo_chunked_forward_dispatch = (original_forward, chunked_forward)
             return True
         except (AttributeError, TypeError, ValueError):
             return False
