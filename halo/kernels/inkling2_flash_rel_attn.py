@@ -883,8 +883,13 @@ class _FlashRelAttnFn(torch.autograd.Function):
                         q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t,
                         dk_h, dv_h, ctx.scaling, win, has_valid, True,
                     )
-                    dk = dk_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(k.dtype) if needs_k else None
-                    dv = dv_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(v.dtype) if needs_v else None
+                    if needs_k and needs_v:
+                        dk = torch.empty((b, kv_h, s, d), device=k.device, dtype=k.dtype)
+                        dv = torch.empty((b, kv_h, s, d), device=v.device, dtype=v.dtype)
+                        cuda_ext.gqa_reduce_dkdv_cuda(dk_h, dv_h, dk, dv, gqa_group)
+                    else:
+                        dk = dk_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(k.dtype) if needs_k else None
+                        dv = dv_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(v.dtype) if needs_v else None
                 else:
                     dk = torch.empty_like(k)
                     dv = torch.empty_like(v)
