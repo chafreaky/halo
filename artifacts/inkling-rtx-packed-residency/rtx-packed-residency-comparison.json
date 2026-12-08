@@ -1,0 +1,46 @@
+{
+  "arms": {
+    "bf16": {
+      "ready_gib": 49.16730499267578,
+      "loaded_gib": 49.16730499267578,
+      "peak_allocated_gib": 80.48430156707764,
+      "peak_reserved_gib": 80.57421875,
+      "rate": 2158.7665253193454,
+      "median_step_ms": 875.0853364999926,
+      "reused": [
+        [
+          26,
+          48,
+          6
+        ]
+      ]
+    },
+    "packed": {
+      "ready_gib": 48.3960657119751,
+      "loaded_gib": 49.16730499267578,
+      "peak_allocated_gib": 79.7218599319458,
+      "peak_reserved_gib": 79.8125,
+      "rate": 2423.806749569733,
+      "median_step_ms": 818.2584390000045,
+      "reused": [
+        [
+          45,
+          48,
+          4
+        ]
+      ]
+    }
+  },
+  "ratio": 1.1227739179488991,
+  "equal": {
+    "losses": true,
+    "grad_norms": true,
+    "batch_digests": true,
+    "layout_digests": true,
+    "stepped_parameters": true,
+    "data_verification": true,
+    "order_verification": true
+  },
+  "max_abs_loss_diff": 0.0,
+  "max_abs_grad_norm_diff": 0.0
+}
