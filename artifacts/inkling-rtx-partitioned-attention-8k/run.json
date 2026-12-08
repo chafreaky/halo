@@ -1,0 +1,20 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "probe",
+  "gate_staging": true,
+  "block_residual": "1",
+  "l2_clip": "0",
+  "retained_layers": "1",
+  "base_commit": "9a44ddb88c6fa7c0c18543a32f9d70973ae79472",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "e5024fc7c07907133c8404fba3cef65073247658",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "01f5d50c1b00c33844aa1d1c7cd4255bc69ff3cc614778e2366db8624b467460",
+  "candidate_bundle_bytes": 5649725,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "preview_result": "/mnt/halo/runs/rtx-near-far-8k-pair-01/preview/result.json",
+  "classification": "preview_not_official",
+  "preview_compare_exit_code": 1
+}
