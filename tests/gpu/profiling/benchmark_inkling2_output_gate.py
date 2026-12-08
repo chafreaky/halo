@@ -116,6 +116,7 @@ def main() -> None:
         probe = torch.randn_like(attention)
         expected = _scored(_eager, attention, logits, probe)
         actual = _scored(fused, attention, logits, probe)
+        assert type(actual[0].grad_fn).__name__ == "_OutputGateBackward"
         for got, want in zip((actual[0], *actual[1]), (expected[0], *expected[1]), strict=True):
             assert torch.equal(got.view(torch.int16), want.view(torch.int16)), shape
         print(
