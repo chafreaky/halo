@@ -145,6 +145,56 @@ def test_message_gate_mix_preserves_module_hooks_and_projection_gradients():
         torch.testing.assert_close(actual, reference, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_checkpointed_loop_messages_share_one_normalization_per_pass(monkeypatch, reentrant):
+    model = _tiny()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    calls = []
+    normalize = inkling2._normalized_message_states
+
+    def count(*args):
+        calls.append(1)
+        return normalize(*args)
+
+    monkeypatch.setattr(inkling2, "_normalized_message_states", count)
+    ids = _input_ids()
+    output = model(input_ids=ids, labels=ids)
+    assert len(calls) == PASSES - 1
+    output.loss.backward()
+    grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    calls.clear()
+    observed = []
+    with model.model.message_input.norm.register_forward_hook(lambda *_: observed.append(1)):
+        reference = model(input_ids=ids, labels=ids)
+        reference.loss.backward()
+    assert len(observed) == len(calls) == (END - START) * (PASSES - 1)
+    torch.testing.assert_close(output.logits, reference.logits, atol=0, rtol=0)
+    for name, param in model.named_parameters():
+        if name in grads:
+            torch.testing.assert_close(grads[name], param.grad, atol=2e-6, rtol=1e-4, msg=name)
+
+
+def test_message_normalization_invalidates_on_mutation_and_ends_with_the_forward():
+    model = _tiny().model
+    message = model.message_input
+    hidden = model.config.hidden_size
+    prior = torch.randn(1, 3, 1, hidden)
+    partial = torch.randn(1, 3, hidden)
+    norm_forward = type(message.norm).forward
+
+    def read_then_mutate(self):
+        old = self.message_input(prior, partial, 0)
+        partial.mul_(-1)
+        new = self.message_input(prior, partial, 0)
+        return old, new
+
+    old, new = inkling2._loop_message_scope(read_then_mutate, norm_forward)(model)
+    assert not torch.equal(old, new)
+    torch.testing.assert_close(new, message(prior, partial, 0), atol=0, rtol=0)
+    assert inkling2._message_normalizer.get() is None
+
+
 def _count_block_calls(model) -> dict[int, int]:
     calls = dict.fromkeys(range(DEPTH), 0)
     for index, layer in enumerate(model.model.layers):
