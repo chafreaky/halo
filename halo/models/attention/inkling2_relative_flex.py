@@ -205,6 +205,8 @@ def _merge_full_attention(near, near_lse, far, far_lse, sinks):
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
+    if q_length == kv_length and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return kwargs.get("attention_mask")
     mask = flash_attention_mask if q_length == kv_length else eager_mask
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
