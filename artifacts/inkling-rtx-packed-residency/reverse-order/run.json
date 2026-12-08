@@ -1,0 +1,25 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "packed-residency-reverse",
+  "gate_staging": true,
+  "block_residual": "1",
+  "fused_output_gate": true,
+  "fused_head_epilogue": true,
+  "gate_norm_pair": "0",
+  "l2_clip": "0",
+  "retained_layers": "1",
+  "base_commit": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "be7171d8a82ff6deac49371ddbcaf21b9ac26955",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "0fded4ccd33121ba20bc1c69bb0a08fc2acc8323ddb53f3c8584c1099e45be31",
+  "candidate_bundle_bytes": 7849522,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "arm_order": [
+    "packed",
+    "bf16"
+  ],
+  "classification": "25-step same-allocation BF16 and packed-only two-layer diagnostic"
+}
