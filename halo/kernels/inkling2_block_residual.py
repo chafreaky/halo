@@ -14,6 +14,15 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def _load_state(blocks, partial, row, state, n_blocks, hidden, cols, mask):
+    if state < n_blocks:
+        value = tl.load(blocks + (row * n_blocks + state) * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        value = tl.load(partial + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+    return value
+
+
 @triton.jit(do_not_specialize=["n_rows", "n_blocks"])
 def _block_residual_fwd(
     blocks_ptr,
@@ -38,11 +47,7 @@ def _block_residual_fwd(
     denominator = tl.zeros((), tl.float32)
     numerator = tl.zeros((BLOCK_H,), tl.float32)
     for state in range(n_blocks + 1):
-        if state < n_blocks:
-            ptr = blocks_ptr + row * n_blocks * hidden + state * hidden + cols
-        else:
-            ptr = partial_ptr + row * hidden + cols
-        values = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+        values = _load_state(blocks_ptr, partial_ptr, row, state, n_blocks, hidden, cols, mask)
         inverse_rms = tl.rsqrt(tl.sum(values * values, 0) / hidden + eps)
         normalized = values * inverse_rms
         score = tl.sum(normalized * query, 0) * scale
@@ -88,11 +93,7 @@ def _block_residual_bwd(
     maximum = tl.full((), float("-inf"), tl.float32)
     denominator = tl.zeros((), tl.float32)
     for state in range(n_blocks + 1):
-        if state < n_blocks:
-            ptr = blocks_ptr + row * n_blocks * hidden + state * hidden + cols
-        else:
-            ptr = partial_ptr + row * hidden + cols
-        values = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+        values = _load_state(blocks_ptr, partial_ptr, row, state, n_blocks, hidden, cols, mask)
         inverse_rms = tl.rsqrt(tl.sum(values * values, 0) / hidden + eps)
         normalized = values * inverse_rms
         score = tl.sum(normalized * query, 0) * scale
@@ -103,14 +104,7 @@ def _block_residual_bwd(
         maximum = next_maximum
 
     for state in range(n_blocks + 1):
-        if state < n_blocks:
-            values_ptr = blocks_ptr + row * n_blocks * hidden + state * hidden + cols
-            grad_ptr = grad_blocks_ptr + row * n_blocks * hidden + state * hidden + cols
-        else:
-            values_ptr = partial_ptr + row * hidden + cols
-            grad_ptr = grad_partial_ptr + row * hidden + cols
-
-        values = tl.load(values_ptr, mask=mask, other=0.0).to(tl.float32)
+        values = _load_state(blocks_ptr, partial_ptr, row, state, n_blocks, hidden, cols, mask)
         inverse_rms = tl.rsqrt(tl.sum(values * values, 0) / hidden + eps)
         normalized = values * inverse_rms
         score = tl.sum(normalized * query, 0) * scale
@@ -123,10 +117,10 @@ def _block_residual_bwd(
         grad_values = inverse_rms * (grad_normalized - normalized * rms_projection)
         if state < n_blocks:
             if NEEDS_BLOCK:
-                tl.store(grad_ptr, grad_values, mask=mask)
+                tl.store(grad_blocks_ptr + (row * n_blocks + state) * hidden + cols, grad_values, mask=mask)
         else:
             if NEEDS_PARTIAL:
-                tl.store(grad_ptr, grad_values, mask=mask)
+                tl.store(grad_partial_ptr + row * hidden + cols, grad_values, mask=mask)
 
 
 class _BlockResidual(torch.autograd.Function):
