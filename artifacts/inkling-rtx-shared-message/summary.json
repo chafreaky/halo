@@ -1,0 +1,29 @@
+{
+  "classification": "single-tree 25-step diagnostic, one repeat per fitting shape",
+  "points": {
+    "16384x1": {
+      "outcome": "fit",
+      "tokens_per_second": 2059.0257118694,
+      "peak_allocated_gib": 78.66449165344238,
+      "previous_private_rate": 2044.7092781653666,
+      "previous_private_peak_gib": 91.04217720031738,
+      "max_abs_loss_delta": 0.0019400715827941895
+    },
+    "32768x1": {
+      "outcome": "does not fit",
+      "traceback_tail": [
+        "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "  File \"/usr/local/lib/python3.12/dist-packages/torch/nn/modules/module.py\", line 1779, in _wrapped_call_impl",
+        "    return self._call_impl(*args, **kwargs)",
+        "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "  File \"/usr/local/lib/python3.12/dist-packages/torch/nn/modules/module.py\", line 1790, in _call_impl",
+        "    return forward_call(*args, **kwargs)",
+        "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "  File \"/usr/local/lib/python3.12/dist-packages/transformers/models/inkling2_loop/modeling_inkling2_loop.py\", line 220, in forward",
+        "    return (hidden_states.float() * scale[..., None, None]).to(input_dtype)",
+        "            ~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~"
+      ],
+      "error": "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 95.03 GiB of which 355.50 MiB is free. Process 1 has 94.68 GiB memory in use. Of the allocated memory 93.66 GiB is allocated by PyTorch, and 209.76 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+    }
+  }
+}
