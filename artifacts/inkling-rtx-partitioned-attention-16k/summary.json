@@ -1,0 +1,63 @@
+{
+  "classification": "One unpaired capacity recording. Stock ran out of memory at 16384. Private comparator f6719e5e includes several other code differences. Attention timings isolate the implementation within one process.",
+  "checks": {
+    "batch_digests": {
+      "pass": true,
+      "problems": []
+    },
+    "order": {
+      "pass": true,
+      "repeats": {}
+    },
+    "data": {
+      "pass": true,
+      "repeats": {}
+    },
+    "finite_losses": {
+      "pass": true,
+      "problems": []
+    },
+    "step1_loss": {
+      "head": [
+        0.8600567579269409
+      ],
+      "band": [
+        0.8509783387184143,
+        0.8681698203086853
+      ],
+      "outside": [],
+      "pass": true
+    },
+    "loss_band": {
+      "pass": true,
+      "outside": []
+    }
+  },
+  "rate": 2669.932913952556,
+  "peak_allocated_gib": 75.749587059021,
+  "reference_rate": 2059.0257118694,
+  "reference_commit": "f6719e5e07d6e373fe4e5799b99eaf0e59469587",
+  "attention_forward_backward": {
+    "2048": {
+      "unsplit_ms": 2.78,
+      "partitioned_ms": 2.76
+    },
+    "4096": {
+      "unsplit_ms": 7.8,
+      "partitioned_ms": 6.4
+    },
+    "8192": {
+      "unsplit_ms": 25.95,
+      "partitioned_ms": 16.52
+    },
+    "16384": {
+      "unsplit_ms": 95.96,
+      "partitioned_ms": 45.95
+    },
+    "32768": {
+      "unsplit_ms": 370.51,
+      "partitioned_ms": 143.42
+    }
+  },
+  "max_abs_loss_delta": 0.0015159845352172852
+}
