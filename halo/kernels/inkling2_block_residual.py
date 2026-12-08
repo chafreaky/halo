@@ -251,7 +251,8 @@ class _BlockResidual(torch.autograd.Function):
             BLOCK_H=block_h,
             num_warps=8,
         )
-        ctx.save_for_backward(block_states, partial_block_states, q_flat, out, lse)
+        partial_save = partial_block_states.to(torch.bfloat16) if partial_block_states.dtype == torch.float32 else partial_block_states
+        ctx.save_for_backward(block_states, partial_save, q_flat, out, lse)
         ctx.block_dtype = block_states.dtype
         ctx.partial_dtype = partial_block_states.dtype
         ctx.eps = eps
