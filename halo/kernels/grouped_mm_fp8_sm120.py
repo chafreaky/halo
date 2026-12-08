@@ -471,11 +471,11 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     use_mxfp4_bwd = env_flag("HALO_INKLING_MXFP4_BWD", True)
     use_mxfp4_gu_fwd = env_flag("HALO_INKLING_MXFP4_GU_FWD", True)
     if use_mxfp4_bwd or use_mxfp4_gu_fwd:
-        from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4_weights_mse  # noqa: PLC0415
+        from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
 
     moe_modules = [m for m in model.modules() if hasattr(m, "_expert_base_proj")]
     n_moe = len(moe_modules)
-    # Keep outer sensitive layers in FP8 forward; middle ~67% use MSE-optimal MXFP4 gate_up forward.
+    # Keep outer sensitive layers in FP8 forward; middle ~67% use no-clip MXFP4 gate_up forward.
     edge_fp8 = max(1, n_moe // 6)
     quantized = 0
     freed_bytes = 0
@@ -499,14 +499,14 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                 fwd_q = fwd_s = bwd_q = bwd_s = None
                 if allow_mxfp4_gu and attr == "gate_up_proj" and K % 128 == 0 and N % 128 == 0:
                     w_fwd_t = w.transpose(1, 2).contiguous()
-                    fwd_q, fwd_s = quant_mxfp4_weights_mse(w_fwd_t.view(E * N, K))
+                    fwd_q, fwd_s = quant_mxfp4(w_fwd_t.view(E * N, K))
                     fwd_q = fwd_q.view(E, N, K // 2).contiguous()
                     fwd_s = fwd_s.view(E, N, K // 32).contiguous()
                     del w_fwd_t
                 else:
                     w_fp8 = (w.float() / scales[:, None, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
                 if use_mxfp4_bwd and K % 128 == 0 and N % 128 == 0:
-                    bwd_q, bwd_s = quant_mxfp4_weights_mse(w.contiguous().view(E * K, N))
+                    bwd_q, bwd_s = quant_mxfp4(w.contiguous().view(E * K, N))
                     bwd_q = bwd_q.view(E, K, N // 2).contiguous()
                     bwd_s = bwd_s.view(E, K, N // 32).contiguous()
                 if fwd_q is not None:
