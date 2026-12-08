@@ -14,7 +14,7 @@ import triton.language as tl
 
 _BM = 32
 _BN = 64
-_BK = 32
+_BK = 64
 
 
 @triton.jit
@@ -24,22 +24,24 @@ def _grouped_mm_kernel(
     offs_ptr,
     out_ptr,
     total_rows,
-    k_size,
-    n_size,
-    a_stride_m,
-    a_stride_k,
-    b_stride_e,
-    b_stride_k,
-    b_stride_n,
-    out_stride_m,
-    out_stride_n,
+    k_size: tl.constexpr,
+    n_size: tl.constexpr,
+    a_stride_m: tl.constexpr,
+    a_stride_k: tl.constexpr,
+    b_stride_e: tl.constexpr,
+    b_stride_k: tl.constexpr,
+    b_stride_n: tl.constexpr,
+    out_stride_m: tl.constexpr,
+    out_stride_n: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
-    col_tile = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(0).to(tl.int64)
+    col_tiles: tl.constexpr = tl.cdiv(n_size, BN)
+    pid = tile // col_tiles
+    col_tile = tile % col_tiles
 
     # Expert e owns tile ids [floor(offs[e-1]/BM)+e,
     # floor(offs[e]/BM)+e]. Binary search the first exclusive upper bound
@@ -95,7 +97,7 @@ def _run_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
     if total_rows == 0 or n_size == 0:
         return out
     row_tiles = total_rows // _BM + num_experts
-    _grouped_mm_kernel[(row_tiles, triton.cdiv(n_size, _BN))](
+    _grouped_mm_kernel[(row_tiles * triton.cdiv(n_size, _BN),)](
         mat_a,
         mat_b,
         offs,
