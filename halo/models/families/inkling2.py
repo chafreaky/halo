@@ -266,11 +266,16 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
 
 
+def _linear_in_dtype(linear: nn.Module) -> torch.dtype:
+    dt = linear.weight.dtype
+    return torch.bfloat16 if dt == torch.float8_e4m3fn else dt
+
+
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     """``linear`` through its own call, which FSDP2's unshard hooks and a PEFT adapter wrap, on input at its weight's
     dtype: fp32 where the run keeps the pin (fp32 masters), the run dtype where it casts it, which upstream's fp32
     input would not meet."""
-    return linear(inputs.to(linear.weight.dtype)).float()
+    return linear(inputs.to(_linear_in_dtype(linear))).float()
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
@@ -294,14 +299,16 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             )
         ):
             gate_input = fused_norm_pack_pair(
-                hidden_states, message, float(norm_eps), self.down_proj.weight.dtype, weight=norm_weight
+                hidden_states, message, float(norm_eps), _linear_in_dtype(self.down_proj), weight=norm_weight
             )
     if gate_input is None:
         if STAGE_GATE_PAIR:
-            gate_input = pack_gate_pair(self.norm(hidden_states), self.norm(message), self.down_proj.weight.dtype)
+            gate_input = pack_gate_pair(
+                self.norm(hidden_states), self.norm(message), _linear_in_dtype(self.down_proj)
+            )
         else:
             gate_input = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1).to(
-                self.down_proj.weight.dtype
+                _linear_in_dtype(self.down_proj)
             )
     gate_hidden_states = self.down_proj(gate_input).float()
     if (
@@ -318,13 +325,13 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         and all(
             type(proj) is nn.Linear
             and getattr(proj.forward, "__func__", None) is nn.Linear.forward
-            and proj.weight.dtype == torch.bfloat16
+            and proj.weight.dtype in (torch.bfloat16, torch.float8_e4m3fn)
             and not _has_module_hooks(proj)
             for proj in (self.forget_gate_proj, self.message_gate_proj)
         )
     ):
-        forget_logits = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
-        gain_logits = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
+        forget_logits = self.forget_gate_proj(gate_hidden_states.to(_linear_in_dtype(self.forget_gate_proj)))
+        gain_logits = self.message_gate_proj(gate_hidden_states.to(_linear_in_dtype(self.message_gate_proj)))
         return inkling2_message_gate_mix(hidden_states, message, forget_logits, gain_logits, projection_outputs=True)
     forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
     gain_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
