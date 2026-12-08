@@ -552,6 +552,146 @@ def _flash_rel_attn_bwd_dkdv(
     )
 
 
+@triton.jit
+def _flash_rel_attn_bwd_dkdv_per_head(
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    DO_ptr,
+    LSE_ptr,
+    DELTA_ptr,
+    REL_ptr,
+    PROJ_ptr,
+    FIRST_K_ptr,
+    VALID_ptr,
+    DK_H_ptr,
+    DV_H_ptr,
+    SCRATCH_ptr,
+    stride_qb, stride_qh, stride_qm, stride_qd,
+    stride_kb, stride_kh, stride_kn, stride_kd,
+    stride_vb, stride_vh, stride_vn, stride_vd,
+    stride_dob, stride_doh, stride_dom, stride_dod,
+    stride_lb, stride_lh, stride_lm,
+    stride_rb, stride_rm, stride_rh, stride_rr,
+    stride_pr, stride_pd,
+    stride_fb, stride_fm,
+    stride_vb_m, stride_vn_m,
+    stride_dkb, stride_dkh, stride_dkn, stride_dkd,
+    stride_dvb, stride_dvh, stride_dvn, stride_dvd,
+    seq_len,
+    rel_extent,
+    window_size,
+    sm_scale,
+    H: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    D_REL: tl.constexpr,
+    HAS_VALID: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    W_SCRATCH: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh % H
+    kv_h = h // GQA_GROUP
+
+    k_start = pid_n * BLOCK_N
+    offs_n = k_start + tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_m_local = tl.arange(0, BLOCK_M)
+    offs_n_local = tl.arange(0, BLOCK_N)
+    offs_r = tl.arange(0, D_REL)
+    offs_w = tl.arange(0, W_SCRATCH)
+    n_mask = offs_n < seq_len
+
+    k = tl.load(K_ptr + b * stride_kb + kv_h * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=n_mask[:, None], other=0.0)
+    v = tl.load(V_ptr + b * stride_vb + kv_h * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=n_mask[:, None], other=0.0)
+
+    if HAS_VALID:
+        vk = tl.load(VALID_ptr + b * stride_vb_m + offs_n * stride_vn_m, mask=n_mask, other=0)
+
+    dk = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
+    dv = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
+
+    cta_id = pid_bh * tl.num_programs(0) + pid_n
+    scratch_base = SCRATCH_ptr + cta_id.to(tl.int64) * (BLOCK_M * W_SCRATCH)
+    gather_col = offs_m_local[:, None] - offs_n_local[None, :] + (BLOCK_N - 1)
+    w_valid_col = offs_w < (BLOCK_M + BLOCK_N - 1)
+
+    q_start_min = (k_start // BLOCK_M) * BLOCK_M
+    if HAS_WINDOW:
+        q_end_max = tl.minimum(seq_len, k_start + BLOCK_N + window_size)
+    else:
+        q_end_max = seq_len
+
+    qk_scale = sm_scale * _LOG2E
+    q_base = Q_ptr + b * stride_qb + h * stride_qh
+    do_base = DO_ptr + b * stride_dob + h * stride_doh
+    lse_base = LSE_ptr + b * stride_lb + h * stride_lh
+    delta_base = DELTA_ptr + b * stride_lb + h * stride_lh
+    rel_h_base = REL_ptr + b * stride_rb + h * stride_rh
+
+    for q_start in range(q_start_min, q_end_max, BLOCK_M):
+        offs_m = q_start + offs_m_local
+        m_mask = offs_m < seq_len
+
+        fk = tl.load(FIRST_K_ptr + b * stride_fb + offs_m * stride_fm, mask=m_mask, other=seq_len)
+        if tl.min(fk, 0) < k_start + BLOCK_N:
+            q = tl.load(q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=m_mask[:, None], other=0.0)
+            do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=m_mask[:, None], other=0.0)
+            lse = tl.load(lse_base + offs_m * stride_lm, mask=m_mask, other=0.0)
+            delta = tl.load(delta_base + offs_m * stride_lm, mask=m_mask, other=0.0)
+
+            qk = tl.dot(q, tl.trans(k)) * qk_scale
+
+            d_lo = q_start - (k_start + BLOCK_N - 1)
+            d_hi = (q_start + BLOCK_M - 1) - k_start
+            if (d_hi >= 0) & (d_lo < rel_extent):
+                rel_q = tl.load(
+                    rel_h_base + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr,
+                    mask=m_mask[:, None],
+                    other=0.0,
+                )
+                w_dist = d_lo + offs_w
+                w_mask = w_valid_col & (w_dist >= 0) & (w_dist < rel_extent)
+                p_tile = tl.load(
+                    PROJ_ptr + offs_r[:, None] * stride_pr + w_dist[None, :] * stride_pd,
+                    mask=w_mask[None, :],
+                    other=0.0,
+                )
+                bias_wide = tl.dot(rel_q, p_tile).to(SCRATCH_ptr.dtype.element_ty)
+                tl.store(scratch_base + offs_m_local[:, None] * W_SCRATCH + offs_w[None, :], bias_wide)
+                tl.debug_barrier()
+                bias = tl.load(scratch_base + offs_m_local[:, None] * W_SCRATCH + gather_col).to(tl.float32)
+                qk = qk + bias * _LOG2E
+
+            valid_qk = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= fk[:, None]) & m_mask[:, None] & n_mask[None, :]
+            if HAS_VALID:
+                valid_qk = valid_qk & (vk[None, :] > 0)
+
+            p = tl.where(valid_qk, tl.math.exp2(qk - lse[:, None] * _LOG2E), 0.0)
+            dv = tl.dot(tl.trans(p.to(do.dtype)), do, dv)
+
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dk = tl.dot(tl.trans(ds.to(q.dtype)), q, dk)
+
+    dk = dk * sm_scale
+    tl.store(
+        DK_H_ptr + b * stride_dkb + h * stride_dkh + offs_n[:, None] * stride_dkn + offs_d[None, :] * stride_dkd,
+        dk.to(DK_H_ptr.dtype.element_ty),
+        mask=n_mask[:, None],
+    )
+    tl.store(
+        DV_H_ptr + b * stride_dvb + h * stride_dvh + offs_n[:, None] * stride_dvn + offs_d[None, :] * stride_dvd,
+        dv.to(DV_H_ptr.dtype.element_ty),
+        mask=n_mask[:, None],
+    )
+
+
 def _block_min_first_key(first_key: torch.Tensor, block_m: int) -> torch.Tensor:
     b, s = first_key.shape
     pad = (-s) % block_m
@@ -583,14 +723,19 @@ class _FlashRelAttnFn(torch.autograd.Function):
         rel_extent = proj.shape[-1]
         gqa_group = h // kv_h
 
-        q = q.contiguous()
-        k = k.contiguous()
-        v = v.contiguous()
-        proj = proj.contiguous()
-        sinks_3d = sinks.expand(b, h, s, 1).squeeze(-1).contiguous()
-        first_key = first_key.contiguous()
+        if q.stride(-1) != 1:
+            q = q.contiguous()
+        if k.stride(-1) != 1:
+            k = k.contiguous()
+        if v.stride(-1) != 1:
+            v = v.contiguous()
+        if proj.stride(-1) != 1:
+            proj = proj.contiguous()
+        sinks_3d = sinks.expand(b, h, s, 1).squeeze(-1)
+        if first_key.stride(-1) != 1:
+            first_key = first_key.contiguous()
         has_valid = valid is not None
-        valid_t = valid.contiguous() if has_valid else first_key
+        valid_t = (valid if valid.stride(-1) == 1 else valid.contiguous()) if has_valid else first_key
 
         block_m = 64
         block_n = 64
@@ -652,7 +797,7 @@ class _FlashRelAttnFn(torch.autograd.Function):
         needs_q, needs_k, needs_v, needs_rel, _, needs_sinks = ctx.needs_input_grad[:6]
 
         delta = torch.empty_like(lse)
-        dsinks = torch.empty_like(sinks_3d) if needs_sinks else delta
+        dsinks = torch.empty((b, h, s), device=q.device, dtype=sinks_3d.dtype) if needs_sinks else delta
 
         block_m = 64
         block_n = 64
@@ -691,29 +836,55 @@ class _FlashRelAttnFn(torch.autograd.Function):
         dk = None
         dv = None
         if needs_k or needs_v:
-            dk = torch.empty_like(k)
-            dv = torch.empty_like(v)
             has_window = ctx.sliding_window is not None
             win = int(ctx.sliding_window) if has_window else 0
-            scratch_k = torch.empty((b * kv_h * num_n, block_m, w_scratch), device=q.device, dtype=q.dtype)
+            if gqa_group > 1 and b * kv_h * num_n < 384:
+                dk_h = torch.empty((b, h, s, d), device=k.device, dtype=k.dtype)
+                dv_h = torch.empty((b, h, s, d), device=v.device, dtype=v.dtype)
+                scratch_k = torch.empty((b * h * num_n, block_m, w_scratch), device=q.device, dtype=q.dtype)
+                _flash_rel_attn_bwd_dkdv_per_head[(num_n, b * h)](
+                    q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t, dk_h, dv_h, scratch_k,
+                    *q.stride(), *k.stride(), *v.stride(), *grad_out_bhsd.stride(), *lse.stride(),
+                    *rel_states.stride(), *proj.stride(), *first_key.stride(), *valid_t.stride(),
+                    *dk_h.stride(), *dv_h.stride(),
+                    s, rel_extent, win, ctx.scaling,
+                    H=h, GQA_GROUP=gqa_group, HEAD_DIM=d, D_REL=d_rel,
+                    HAS_VALID=has_valid, HAS_WINDOW=has_window,
+                    BLOCK_M=block_m, BLOCK_N=block_n, W_SCRATCH=w_scratch,
+                    num_warps=4, num_stages=2,
+                )
+                dk = dk_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(k.dtype) if needs_k else None
+                dv = dv_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(v.dtype) if needs_v else None
+            else:
+                dk = torch.empty_like(k)
+                dv = torch.empty_like(v)
+                scratch_k = torch.empty((b * kv_h * num_n, block_m, w_scratch), device=q.device, dtype=q.dtype)
 
-            _flash_rel_attn_bwd_dkdv[(num_n, b * kv_h)](
-                q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t, dk, dv, scratch_k,
-                *q.stride(), *k.stride(), *v.stride(), *grad_out_bhsd.stride(), *lse.stride(),
-                *rel_states.stride(), *proj.stride(), *first_key.stride(), *valid_t.stride(),
-                *dk.stride(), *dv.stride(),
-                s, rel_extent, win, ctx.scaling,
-                KV_H=kv_h, GQA_GROUP=gqa_group, HEAD_DIM=d, D_REL=d_rel,
-                HAS_VALID=has_valid, HAS_WINDOW=has_window,
-                BLOCK_M=block_m, BLOCK_N=block_n, W_SCRATCH=w_scratch,
-                num_warps=4, num_stages=2,
-            )
-            if not needs_k:
-                dk = None
-            if not needs_v:
-                dv = None
+                _flash_rel_attn_bwd_dkdv[(num_n, b * kv_h)](
+                    q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t, dk, dv, scratch_k,
+                    *q.stride(), *k.stride(), *v.stride(), *grad_out_bhsd.stride(), *lse.stride(),
+                    *rel_states.stride(), *proj.stride(), *first_key.stride(), *valid_t.stride(),
+                    *dk.stride(), *dv.stride(),
+                    s, rel_extent, win, ctx.scaling,
+                    KV_H=kv_h, GQA_GROUP=gqa_group, HEAD_DIM=d, D_REL=d_rel,
+                    HAS_VALID=has_valid, HAS_WINDOW=has_window,
+                    BLOCK_M=block_m, BLOCK_N=block_n, W_SCRATCH=w_scratch,
+                    num_warps=4, num_stages=2,
+                )
+                if not needs_k:
+                    dk = None
+                if not needs_v:
+                    dv = None
 
-        dsinks_out = dsinks.view(ctx.sinks_shape) if needs_sinks else None
+        if needs_sinks:
+            dsinks_4d = dsinks.unsqueeze(-1)
+            reduce_dims = [i for i, sz in enumerate(ctx.sinks_shape) if sz == 1 and dsinks_4d.shape[i] != 1]
+            if reduce_dims:
+                dsinks_out = dsinks_4d.sum(dim=reduce_dims, keepdim=True, dtype=torch.float32).to(sinks_3d.dtype)
+            else:
+                dsinks_out = dsinks_4d.view(ctx.sinks_shape)
+        else:
+            dsinks_out = None
         return dq, dk, dv, drel, None, dsinks_out, None, None, None, None
 
 

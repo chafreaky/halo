@@ -141,7 +141,7 @@ def quantize_frozen_inkling_linears_fp8(model: nn.Module) -> int:
         if module.bias is not None and module.bias.requires_grad:
             continue
         out_f, in_f = w.shape
-        if out_f < 512 or in_f < 512 or out_f % 16 != 0 or in_f % 16 != 0:
+        if out_f < 1024 or in_f < 1024 or out_f % 16 != 0 or in_f % 16 != 0:
             continue
         with torch.no_grad():
             w_fp8, w_fp8_t, scale_out, scale_in = quantize_frozen_weight_dual_fp8(w.data)
