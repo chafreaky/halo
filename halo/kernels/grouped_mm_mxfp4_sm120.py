@@ -65,53 +65,15 @@ def _quant_mxfp4_kernel(
     inv_scale = ((254 - exp_i) << 23).to(tl.float32, bitcast=True)
 
     ve = x_e * inv_scale[:, None]
-    se = tl.where(ve < 0.0, 8, 0)
-    ae = tl.abs(ve)
-    ce = (
-        se
-        | tl.where(
-            ae < 0.25,
-            0,
-            tl.where(
-                ae < 0.75,
-                1,
-                tl.where(
-                    ae < 1.25,
-                    2,
-                    tl.where(
-                        ae < 1.75,
-                        3,
-                        tl.where(ae < 2.50, 4, tl.where(ae < 3.50, 5, tl.where(ae < 5.00, 6, 7))),
-                    ),
-                ),
-            ),
-        )
-    ).to(tl.uint8)
-
     vo = x_o * inv_scale[:, None]
-    so = tl.where(vo < 0.0, 8, 0)
-    ao = tl.abs(vo)
-    co = (
-        so
-        | tl.where(
-            ao < 0.25,
-            0,
-            tl.where(
-                ao < 0.75,
-                1,
-                tl.where(
-                    ao < 1.25,
-                    2,
-                    tl.where(
-                        ao < 1.75,
-                        3,
-                        tl.where(ao < 2.50, 4, tl.where(ao < 3.50, 5, tl.where(ao < 5.00, 6, 7))),
-                    ),
-                ),
-            ),
-        )
+    packed = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp, 0, 0, 0}; }",
+        constraints="=r,f,f",
+        args=[ve, vo],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
     ).to(tl.uint8)
-    packed = ce | (co << 4)
 
     out_k = offs_b[:, None] * 16 + pair_idx[None, :]
     tl.store(q_ptr + row * (K // 2) + out_k, packed, mask=b_mask[:, None])

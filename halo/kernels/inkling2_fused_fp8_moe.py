@@ -92,28 +92,14 @@ def _swiglu_quant_fp8_fwd_kernel(
 
 
 @triton.jit
-def _encode_e2m1_nibble(v):
-    s = tl.where(v < 0.0, 8, 0)
-    a = tl.abs(v)
-    return (
-        s
-        | tl.where(
-            a < 0.25,
-            0,
-            tl.where(
-                a < 0.75,
-                1,
-                tl.where(
-                    a < 1.25,
-                    2,
-                    tl.where(
-                        a < 1.75,
-                        3,
-                        tl.where(a < 2.50, 4, tl.where(a < 3.50, 5, tl.where(a < 5.00, 6, 7))),
-                    ),
-                ),
-            ),
-        )
+def _pack_e2m1x2_ptx(ve, vo):
+    return tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp, 0, 0, 0}; }",
+        constraints="=r,f,f",
+        args=[ve, vo],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
     ).to(tl.uint8)
 
 
@@ -165,7 +151,7 @@ def _unpermute_bwd_quant_mxfp4_kernel(
         scaled_max = tl.maximum(amax / 6.0, 1e-30)
         exp_i = tl.clamp(tl.math.ceil(tl.math.log2(scaled_max)) + 127.0, 1.0, 254.0).to(tl.int32)
         inv_scale = ((254 - exp_i) << 23).to(tl.float32, bitcast=True)
-        packed = _encode_e2m1_nibble(xe * inv_scale[:, None]) | (_encode_e2m1_nibble(xo * inv_scale[:, None]) << 4)
+        packed = _pack_e2m1x2_ptx(xe * inv_scale[:, None], xo * inv_scale[:, None])
         out_k = offs_b[:, None] * 16 + pair_idx[None, :]
         tl.store(dexp_q_ptr + row * (H // 2) + out_k, packed, mask=b_mask[:, None])
         tl.store(dexp_s_ptr + row * h_groups + offs_b, exp_i.to(tl.uint8), mask=b_mask)
@@ -238,13 +224,13 @@ def _swiglu_bwd_fp8_to_mxfp4_kernel(
         amax_g = tl.maximum(tl.max(tl.abs(dge), axis=1), tl.max(tl.abs(dgo), axis=1))
         exp_g = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_g / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
         inv_sg = ((254 - exp_g) << 23).to(tl.float32, bitcast=True)
-        pk_g = _encode_e2m1_nibble(dge * inv_sg[:, None]) | (_encode_e2m1_nibble(dgo * inv_sg[:, None]) << 4)
+        pk_g = _pack_e2m1x2_ptx(dge * inv_sg[:, None], dgo * inv_sg[:, None])
 
         # Quantize du block-32
         amax_u = tl.maximum(tl.max(tl.abs(due), axis=1), tl.max(tl.abs(duo), axis=1))
         exp_u = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_u / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
         inv_su = ((254 - exp_u) << 23).to(tl.float32, bitcast=True)
-        pk_u = _encode_e2m1_nibble(due * inv_su[:, None]) | (_encode_e2m1_nibble(duo * inv_su[:, None]) << 4)
+        pk_u = _pack_e2m1x2_ptx(due * inv_su[:, None], duo * inv_su[:, None])
 
         out_k = offs_b[:, None] * 16 + pair_idx[None, :]
         tl.store(dgu_q_ptr + base_q + out_k, pk_g, mask=b_mask[:, None])
@@ -287,12 +273,12 @@ def _swiglu_quant_fp8_fwd_save_mxfp4_kernel(
     amax_g = tl.maximum(tl.max(tl.abs(ge), axis=1), tl.max(tl.abs(go), axis=1))
     exp_g = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_g / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
     inv_sg = ((254 - exp_g) << 23).to(tl.float32, bitcast=True)
-    pk_g = _encode_e2m1_nibble(ge * inv_sg[:, None]) | (_encode_e2m1_nibble(go * inv_sg[:, None]) << 4)
+    pk_g = _pack_e2m1x2_ptx(ge * inv_sg[:, None], go * inv_sg[:, None])
 
     amax_u = tl.maximum(tl.max(tl.abs(ue), axis=1), tl.max(tl.abs(uo), axis=1))
     exp_u = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_u / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
     inv_su = ((254 - exp_u) << 23).to(tl.float32, bitcast=True)
-    pk_u = _encode_e2m1_nibble(ue * inv_su[:, None]) | (_encode_e2m1_nibble(uo * inv_su[:, None]) << 4)
+    pk_u = _pack_e2m1x2_ptx(ue * inv_su[:, None], uo * inv_su[:, None])
 
     out_k = offs_b[:, None] * 16 + pair_idx[None, :]
     tl.store(gu_q_ptr + base_q + out_k, pk_g, mask=b_mask[:, None])
@@ -373,12 +359,12 @@ def _swiglu_bwd_mxfp4_to_mxfp4_kernel(
         amax_g = tl.maximum(tl.max(tl.abs(dge), axis=1), tl.max(tl.abs(dgo), axis=1))
         exp_g = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_g / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
         inv_sg = ((254 - exp_g) << 23).to(tl.float32, bitcast=True)
-        pk_g = _encode_e2m1_nibble(dge * inv_sg[:, None]) | (_encode_e2m1_nibble(dgo * inv_sg[:, None]) << 4)
+        pk_g = _pack_e2m1x2_ptx(dge * inv_sg[:, None], dgo * inv_sg[:, None])
 
         amax_u = tl.maximum(tl.max(tl.abs(due), axis=1), tl.max(tl.abs(duo), axis=1))
         exp_u = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_u / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
         inv_su = ((254 - exp_u) << 23).to(tl.float32, bitcast=True)
-        pk_u = _encode_e2m1_nibble(due * inv_su[:, None]) | (_encode_e2m1_nibble(duo * inv_su[:, None]) << 4)
+        pk_u = _pack_e2m1x2_ptx(due * inv_su[:, None], duo * inv_su[:, None])
 
         tl.store(dgu_q_ptr + base_q + out_k, pk_g, mask=b_mask[:, None])
         tl.store(dgu_q_ptr + base_q + (W // 2) + out_k, pk_u, mask=b_mask[:, None])
