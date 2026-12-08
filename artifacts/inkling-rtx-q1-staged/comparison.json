@@ -1,0 +1,35 @@
+{
+  "point": "1024x8",
+  "control_run": "rtx-gate-staging-01",
+  "classification": "separate single 25-step runs, same staged gate and retention settings",
+  "losses": {
+    "exact": false,
+    "max_abs_delta": 0.002660810947418213,
+    "mean_delta": -9.253025054931641e-06
+  },
+  "grad_norms": {
+    "exact": false,
+    "max_abs_delta": 0.039859622716903687,
+    "mean_delta": 0.0002481180429458618
+  },
+  "tokens_per_second_per_gpu": {
+    "control": 2857.0090393712912,
+    "candidate": 3279.375371725309,
+    "percent_change": 14.78351403630711
+  },
+  "peak_mem_allocated_gib": {
+    "control": 77.78178024291992,
+    "candidate": 77.68454456329346,
+    "percent_change": -0.12501086928428107
+  },
+  "batch_digests_identical": true,
+  "layout_digests_identical": true,
+  "stepped_parameters_identical": true,
+  "tokens_per_step_list_identical": true,
+  "retention_log": [
+    "found 24 decoder layers",
+    "measured 48 eligible calls of 48 at 56.57 GiB peak reserved",
+    "verified 10 of 10 budgeted calls",
+    "reused 10 of 48 decoder invocations at step 4"
+  ]
+}

@@ -1,0 +1,20 @@
+max absolute difference 128 1 0 1.1920928955078125e-06
+max absolute difference 128 1 1 0.001953125
+max absolute difference 128 1 2 9.5367431640625e-07
+eager/fused median ms 128 2 [0.6348044999988645, 0.38512849999960963]
+max absolute difference 1024 1 0 1.3709068298339844e-06
+max absolute difference 1024 1 1 0.0078125
+max absolute difference 1024 1 2 1.0728836059570312e-06
+eager/fused median ms 1024 6 [0.8109050000015827, 0.39437399999897593]
+max absolute difference 8192 1 0 2.384185791015625e-06
+max absolute difference 8192 1 1 0.0078125
+max absolute difference 8192 1 2 2.6226043701171875e-06
+eager/fused median ms 8192 2 [3.321442500002547, 0.7462280000005705]
+max absolute difference 8192 1 0 2.86102294921875e-06
+max absolute difference 8192 1 1 0.0078125
+max absolute difference 8192 1 2 1.6689300537109375e-06
+eager/fused median ms 8192 6 [6.506570500004472, 1.1256799999976863]
+max absolute difference 128 3 0 0.0
+max absolute difference 128 3 1 0.0
+max absolute difference 128 3 2 0.0
+RESULT: PASS
