@@ -633,6 +633,29 @@ def _short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        positions = getattr(self, "document_positions", None) if cache is None else None
+        if (
+            positions is not None
+            and positions.is_cuda
+            and positions.dim() == 2
+            and positions.shape[0] == 1
+            and hidden_states.shape[0] == 1
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            input_dtype = hidden_states.dtype
+            residual = hidden_states.float()
+            context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
+            weight = self.conv1d.weight.squeeze(1)
+            out = inkling2_modeling.causal_conv1d_fn(context, weight, self.conv1d.bias)
+            pos = positions[0]
+            index = torch.arange(pos.shape[0], device=pos.device)
+            for lag in range(1, self.conv_kernel_size):
+                cross = (pos < lag) & (index >= lag)
+                shifted = F.pad(context[:, :, :-lag], (lag, 0))
+                leaked = weight[:, self.conv_kernel_size - 1 - lag].view(1, -1, 1) * shifted
+                out = torch.where(cross.view(1, 1, -1), out - leaked.to(out.dtype), out)
+            out = (out.transpose(1, 2) + residual) / math.sqrt(self.conv_kernel_size + 1)
+            return out.to(input_dtype)
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -665,8 +688,17 @@ def _dynamic_short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-        if not taps:
+        positions = getattr(self, "document_positions", None) if cache is None else None
+        capturing_packed = (
+            positions is not None
+            and positions.is_cuda
+            and positions.dim() == 2
+            and positions.shape[0] == 1
+            and hidden_states.shape[0] == 1
+            and torch.cuda.is_current_stream_capturing()
+        )
+        taps = () if (cache is not None or capturing_packed) else _layer_crossing_taps(self, hidden_states)
+        if not taps and not capturing_packed:
             return upstream(
                 self,
                 hidden_states,

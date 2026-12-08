@@ -154,6 +154,21 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._inkling_cudagraph = None
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        if self._inkling_cudagraph is None:
+            from halo.kernels.inkling2_cudagraph import InklingCUDAGraphRunner  # noqa: PLC0415
+
+            self._inkling_cudagraph = InklingCUDAGraphRunner()
+        if not self._inkling_cudagraph.disabled:
+            prepared = self._prepare_inputs(inputs)
+            cg_loss = self._inkling_cudagraph.step(self, model, prepared, num_items_in_batch=num_items_in_batch)
+            if cg_loss is not None:
+                self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+                self._accumulate_attention_flops(inputs)
+                return cg_loss
+        return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where

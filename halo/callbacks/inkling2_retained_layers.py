@@ -465,6 +465,16 @@ class InklingRetainedLayersCallback(TrainerCallback):
                 logger.info(
                     "Inkling reentrant tape verified %d of %d budgeted calls", len(self.verified), len(self.admitted)
                 )
+                if len(self.verified) == len(self.measured) and len(self.measured) > 0:
+                    for ref in self.model_layers:
+                        layer = ref()
+                        if layer is not None:
+                            layer.gradient_checkpointing = False
+                    self.model_layers.clear()
+                    logger.info(
+                        "Inkling reentrant tape disabled gradient checkpointing directly (all %d calls fit)",
+                        len(self.verified),
+                    )
             elif self.phase == "retain":
                 reused = sum(frame.reused for frame in self.frames)
                 if reused != self.last_count:
