@@ -1,0 +1,21 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "probe",
+  "gate_staging": true,
+  "block_residual": "1",
+  "gate_norm_pair": "0",
+  "l2_clip": "0",
+  "retained_layers": "1",
+  "base_commit": "e27a487d703f71c01187ff1f501454845b69b04a",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "1476a0ec7536d1fe302f3b9ccbeec9699afe6a1b",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "9806940641398de20314009c4393dd751111655f7dfc5b41e201b595812f3534",
+  "candidate_bundle_bytes": 6695345,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "preview_result": "/mnt/halo/runs/rtx-one-guard-1k1-pair-01/preview/result.json",
+  "classification": "preview_not_official",
+  "preview_compare_exit_code": 1
+}

@@ -1,0 +1,21 @@
+{
+  "step": 6,
+  "wall_ns": 671360042,
+  "families": {
+    "other": {
+      "calls": 16073,
+      "summed_activity_ns": 296684599,
+      "idle_before_correlated_api_ns": 248366795
+    },
+    "direct_copy_kernel_cuda": {
+      "calls": 3139,
+      "summed_activity_ns": 18512757,
+      "idle_before_correlated_api_ns": 42463957
+    },
+    "bfloat16_copy_kernel_cuda": {
+      "calls": 1990,
+      "summed_activity_ns": 4020689,
+      "idle_before_correlated_api_ns": 3384064
+    }
+  }
+}
