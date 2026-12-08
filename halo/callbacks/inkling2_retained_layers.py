@@ -257,6 +257,8 @@ class InklingRetainedLayersCallback(TrainerCallback):
         self.baseline = None
         self.epoch_steps = 0
         self.last_count = None
+        self.budget_cap = None
+        self.release_cache = False
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
         if (
@@ -284,6 +286,8 @@ class InklingRetainedLayersCallback(TrainerCallback):
         self.measured.clear()
         self.verified.clear()
         self.last_count = None
+        self.budget_cap = None
+        self.release_cache = False
 
     def on_step_begin(self, args, state, control, **kwargs):
         self.close()
@@ -293,11 +297,17 @@ class InklingRetainedLayersCallback(TrainerCallback):
             return
         self.calls, self.costs, self.results = [], {}, {}
         self.admitted = set()
+        if self.release_cache:
+            # The previous trial released its tapes, but the allocator can keep their segments reserved.
+            torch.cuda.empty_cache()
+            self.release_cache = False
         free, total = torch.cuda.mem_get_info()
         self.limit = int(total * DENSE_BUDGET_FRACTION) - max(0, total - free - torch.cuda.memory_reserved())
         if self.baseline is not None:
             peak, reserved = self.baseline
             available = max(0, self.limit - reserved) * peak // max(1, reserved, peak)
+            if self.budget_cap is not None:
+                available = min(available, self.budget_cap)
             for index, (_, cost) in enumerate(self.measured):
                 if cost <= 0 or cost > available or (self.phase == "retain" and index not in self.verified):
                     continue
@@ -342,7 +352,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
             if self.phase != "measure" and index not in self.admitted:
                 return original(function, *inputs, **kwargs)
             if self.phase != "measure" and torch.cuda.memory_reserved() > self.limit:
-                self._invalidate()
+                self._back_off()
                 return original(function, *inputs, **kwargs)
             if _layer_state(layer) is None:
                 self.costs[index] = 0
@@ -366,7 +376,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
                         try:
                             frame.sample = out.detach().clone()
                         except torch.OutOfMemoryError:
-                            self._invalidate()
+                            self._back_off()
                     elif (
                         call == 2
                         and frame.sample is not None
@@ -379,7 +389,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
                                 == frame.sample.contiguous().view(torch.uint8)
                             ).all()
                         except torch.OutOfMemoryError:
-                            self._invalidate()
+                            self._back_off()
                         frame.sample = None
                 return out
 
@@ -389,13 +399,23 @@ class InklingRetainedLayersCallback(TrainerCallback):
                 return snapshot, tuple(t._version for t in function.keywords.values() if isinstance(t, torch.Tensor))
 
             return original(
-                _measured_body(function, frame, layer_state, observe, self.phase == "retain", self._invalidate),
+                _measured_body(function, frame, layer_state, observe, self.phase == "retain", self._back_off),
                 *inputs,
             )
 
         return checkpoint_fn
 
+    def _back_off(self):
+        # All retained forwards still own their ordinary reentrant checkpoint. Dropping a tape
+        # therefore returns that call to normal replay during this same backward pass.
+        attempted = sum(self.measured[i][1] for i in self.admitted)
+        self.budget_cap = attempted * 3 // 4
+        self.release_cache = True
+        self.close()
+        logger.info("Inkling reentrant tape reduced its added activation budget to %.2f GiB", self.budget_cap / 2**30)
+
     def _invalidate(self):
+        self.budget_cap = None
         self.close()
         self.phase, self.baseline = "measure", None
         self.measured.clear()
@@ -429,8 +449,10 @@ class InklingRetainedLayersCallback(TrainerCallback):
                         len(self.calls),
                         self.baseline[1] / 2**30,
                     )
-            elif len(self.calls) != len(self.measured) or torch.cuda.max_memory_reserved() > self.limit:
+            elif len(self.calls) != len(self.measured):
                 self._invalidate()
+            elif self.admitted and torch.cuda.max_memory_reserved() > self.limit:
+                self._back_off()
             elif self.phase == "verify" and self.results:
                 keys = list(self.results)
                 flags = torch.stack([self.results[k] for k in keys]).tolist()

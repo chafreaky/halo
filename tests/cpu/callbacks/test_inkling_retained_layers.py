@@ -147,3 +147,28 @@ def test_guard_traversal_keeps_order_aliases_and_descendant_hooks(monkeypatch):
         assert retained._layer_state(layer) is None
     monkeypatch.setattr(shared, "named_modules", lambda *args: iter(()))
     assert retained._layer_state(layer) is None
+
+
+def test_reservation_overshoot_keeps_calibration_and_retries_a_smaller_set(monkeypatch):
+    layer = torch.nn.Identity()
+    layer.gradient_checkpointing = True
+    layer._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=True)
+    cb = retained.InklingRetainedLayersCallback()
+    cb.model_layers = [weakref.ref(layer)]
+    cb.phase, cb.active, cb.epoch_steps = "retain", True, 4
+    cb.calls = [0, 1, 2]
+    cb.measured = [(i, 100) for i in cb.calls]
+    cb.verified, cb.admitted = {0, 1, 2}, {0, 1}
+    cb.baseline, cb.limit = (500, 550), 850
+    reserve = [900]
+    monkeypatch.setattr(retained, "_observed", lambda: False)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: reserve[0])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: reserve[0])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: reserve.__setitem__(0, 550))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (1000 - reserve[0], 1000))
+    cb.on_step_end(None, SimpleNamespace(global_step=4), None)
+    assert cb.phase == "retain" and cb.verified == {0, 1, 2}
+    assert cb.budget_cap == 150 and cb.baseline == (500, 550)
+    cb.on_step_begin(None, None, None)
+    assert reserve == [550] and cb.admitted == {0}
+    cb.close()
