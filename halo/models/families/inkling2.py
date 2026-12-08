@@ -17,8 +17,13 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.gated_residual import inkling2_message_gate_mix, warm_inkling2_message_gate_mix
-from halo.kernels.inkling_gate_pair import STAGE_GATE_PAIR, pack_gate_pair
 from halo.kernels.inkling2_block_residual import fused_block_attention_residual
+from halo.kernels.inkling2_output_gate import (
+    FUSE_OUTPUT_GATE,
+    inkling2_loop_output_gate,
+    warm_inkling2_loop_output_gate,
+)
+from halo.kernels.inkling_gate_pair import STAGE_GATE_PAIR, pack_gate_pair
 from halo.kernels.softcapped_swiglu import SUPPORTED_DTYPES as SWIGLU_DTYPES
 from halo.kernels.softcapped_swiglu import SoftcappedSwiGLU, warm_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -38,6 +43,7 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+UPSTREAM_LOOP_GATED_OUTPUT_FORWARD = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection.forward
 
 _EXPERT_SOFTCAP_FORWARDS = {
     cls: cls.forward
@@ -48,18 +54,38 @@ _EXPERT_SOFTCAP_FORWARDS = {
 }
 
 
-def _has_softcap_hooks(cap):
+def _has_module_hooks(module):
     hooks = nn.modules.module
     return (
-        cap._forward_hooks
-        or cap._forward_pre_hooks
-        or cap._backward_hooks
-        or cap._backward_pre_hooks
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
         or hooks._global_forward_hooks
         or hooks._global_forward_pre_hooks
         or hooks._global_backward_hooks
         or hooks._global_backward_pre_hooks
     )
+
+
+def _warm_loop_output_gate(model: nn.Module) -> None:
+    projection = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection
+    for module in model.modules():
+        if isinstance(module, projection):
+            warm_inkling2_loop_output_gate(module.gate_proj.weight.device)
+            return
+
+
+def _loop_gated_output_forward(self, attn_output, hidden_states):
+    if (
+        not FUSE_OUTPUT_GATE
+        or type(self).forward is not _loop_gated_output_forward
+        or self._compiled_call_impl is not None
+        or _has_module_hooks(self)
+    ):
+        return UPSTREAM_LOOP_GATED_OUTPUT_FORWARD(self, attn_output, hidden_states)
+    gate_logits = self.gate_proj(hidden_states)
+    return self.linear(inkling2_loop_output_gate(attn_output, gate_logits))
 
 
 def _expert_caps(activation):
@@ -71,7 +97,7 @@ def _expert_caps(activation):
             or cap._compiled_call_impl is not None
             or type(cap.softcap) not in (int, float)
             or cap.softcap == 0
-            or _has_softcap_hooks(cap)
+            or _has_module_hooks(cap)
         ):
             return None
     return float(activation.gate_softcap.softcap), float(activation.up_softcap.softcap)
@@ -664,6 +690,16 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(_warm_expert_activation)
     register_kernel_warmup(_warm_unweighted_rms_norm)
     register_kernel_warmup(_warm_inkling2_message_gate)
+    if FUSE_OUTPUT_GATE:
+        register_kernel_warmup(_warm_loop_output_gate)
+    output_projection = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection
+    if output_projection.forward is not _loop_gated_output_forward:
+        verify_upstream_parameters(
+            output_projection.forward,
+            ("self", "attn_output", "hidden_states"),
+            "_loop_gated_output_forward",
+        )
+        patch_layer_forward(output_projection, _loop_gated_output_forward)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

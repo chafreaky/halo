@@ -576,7 +576,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_block_sparse_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
-    "kernels/test_inkling2_message_gate_mix.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300),
+    "kernels/test_inkling2_message_gate_mix.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=300
+    ),
     "kernels/test_fla_l2norm_constant_nb.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_sdpa_flex_sliding.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_reward_scorer_flex_sliding.py": TestSpec(
@@ -3205,6 +3207,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_grouped_mm.py",
     "profiling/benchmark_head_logprobs.py",
     "profiling/benchmark_hyper_connection.py",
+    "profiling/benchmark_inkling2_output_gate.py",
     "profiling/benchmark_loss_head.py",
     "profiling/benchmark_lowp_kernels.py",
     "profiling/benchmark_matmul_precision.py",
