@@ -244,6 +244,50 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
+        if (
+            tokens.is_cuda
+            and self._stores_fused_glu
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and not getattr(self, "has_expert_bias", False)
+            and hasattr(self, "act_fn")
+            and hasattr(self.act_fn, "gate_softcap")
+            and hasattr(self.act_fn, "up_softcap")
+            and not self.gate_up_proj.requires_grad
+            and not self.down_proj.requires_grad
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            from halo.kernels.grouped_mm_fp8_sm120 import (  # noqa: PLC0415
+                FUSE_FP8_EXPERTS,
+                maybe_quantize_frozen_expert_param,
+            )
+            from halo.kernels.inkling2_fused_fp8_moe import (  # noqa: PLC0415
+                FUSE_FP8_MOE_PIPE,
+                fused_fp8_inkling_moe,
+            )
+
+            if FUSE_FP8_EXPERTS and FUSE_FP8_MOE_PIPE:
+                gu_scales = maybe_quantize_frozen_expert_param(self.gate_up_proj)
+                dn_scales = maybe_quantize_frozen_expert_param(self.down_proj)
+                if gu_scales is not None and dn_scales is not None:
+                    counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+                    sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                        experts, weights, self.experts_per_rank, counts
+                    )
+                    caps = (float(self.act_fn.gate_softcap.softcap), float(self.act_fn.up_softcap.softcap))
+                    return fused_fp8_inkling_moe(
+                        tokens,
+                        sorted_weights,
+                        sorted_token_idx,
+                        inv_map,
+                        offs,
+                        self.gate_up_proj,
+                        gu_scales,
+                        self.down_proj,
+                        dn_scales,
+                        caps,
+                        output_dtype,
+                    )
+
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )

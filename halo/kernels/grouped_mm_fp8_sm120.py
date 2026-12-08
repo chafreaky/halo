@@ -299,25 +299,26 @@ def _tma_grouped_mm_fp8_nt_kernel(
     out_desc.store([local_row, col_tile * BN], acc.to(tl.bfloat16))
 
 
-def _run_grouped_mm_fp8(
-    mat_a: torch.Tensor,
+def run_grouped_mm_fp8_prequant(
+    a_fp8: torch.Tensor,
+    a_scales: torch.Tensor,
     w_fp8: torch.Tensor,
     w_scales: torch.Tensor,
     offs: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    total_rows, k_size = mat_a.shape
+    total_rows, k_size = a_fp8.shape
     num_experts, b_k, n_size = w_fp8.shape
     if k_size != b_k:
         raise ValueError(f"grouped_mm_fp8 K mismatch: {k_size} != {b_k}")
-    out = torch.empty((total_rows, n_size), device=mat_a.device, dtype=mat_a.dtype)
+    out = torch.empty((total_rows, n_size), device=a_fp8.device, dtype=out_dtype)
     if total_rows == 0 or n_size == 0:
         return out
-    a_fp8, a_scales = quant_row_fp8(mat_a)
 
     if (
         FUSE_FP8_TMA
         and hasattr(tl, "make_tensor_descriptor")
-        and mat_a.dtype == torch.bfloat16
+        and out_dtype == torch.bfloat16
         and k_size % 128 == 0
         and n_size % 16 == 0
     ):
@@ -392,6 +393,22 @@ def _run_grouped_mm_fp8(
         num_stages=ns,
     )
     return out
+
+
+def _run_grouped_mm_fp8(
+    mat_a: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scales: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    total_rows, k_size = mat_a.shape
+    num_experts, b_k, n_size = w_fp8.shape
+    if k_size != b_k:
+        raise ValueError(f"grouped_mm_fp8 K mismatch: {k_size} != {b_k}")
+    if total_rows == 0 or n_size == 0:
+        return torch.empty((total_rows, n_size), device=mat_a.device, dtype=mat_a.dtype)
+    a_fp8, a_scales = quant_row_fp8(mat_a)
+    return run_grouped_mm_fp8_prequant(a_fp8, a_scales, w_fp8, w_scales, offs, out_dtype=mat_a.dtype)
 
 
 class _FrozenFP8GroupedMM(torch.autograd.Function):

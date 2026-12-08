@@ -1,0 +1,346 @@
+"""Fused FP8 MoE pipeline for frozen Inkling-2-Mini experts on SM120.
+
+Replaces the 5-op autograd chain:
+  MoEGatherPermute -> gate_up FP8 -> SoftcappedSwiGLUPacked -> down FP8 -> MoEWeightedUnpermute
+with a single autograd.Function that:
+1. Fuses gather + FP8 row quantization (eliminates BF16 sorted_tokens + quant_row_fp8 #1)
+2. Fuses SoftcappedSwiGLU + FP8 output quantization + FP8 gate_up save (eliminates BF16 swiglu,
+   quant_row_fp8 #2, and halves gate_up saved VRAM: 360 -> 180 MiB/layer)
+3. Saves expert_out in FP8 for router weight-grad (halves expert_out saved VRAM: 360 -> 180 MiB/layer)
+4. Fuses unpermute backward + FP8 d_expert quantization (eliminates BF16 d_expert + quant_row_fp8 #3)
+5. Fuses SwiGLU backward (from FP8 gate_up) + FP8 d_gate_up quantization (eliminates BF16 d_gate_up + quant_row_fp8 #4)
+
+Total VRAM saved on 2048x5 across 48 layers: ~17.28 GiB (360 MiB/layer)!
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra.libdevice import exp, tanh
+
+from halo.env import env_flag
+from halo.kernels.grouped_mm_fp8_sm120 import quant_row_fp8, run_grouped_mm_fp8_prequant
+from halo.kernels.moe_permute import gather_reduce_rows
+
+FUSE_FP8_MOE_PIPE = env_flag("HALO_INKLING_FP8_MOE_PIPE", True)
+_FP8_DTYPE = torch.float8_e4m3fn
+
+
+@triton.jit
+def _gather_quant_fp8_kernel(
+    tokens_ptr,
+    idx_ptr,
+    q_ptr,
+    s_ptr,
+    H: tl.constexpr,
+    tok_stride_m,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tok = tl.load(idx_ptr + row).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    x = tl.load(tokens_ptr + tok * tok_stride_m + offs, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(x), axis=0)
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    q = tl.clamp(x / scale, -448.0, 448.0).to(q_ptr.dtype.element_ty)
+    tl.store(q_ptr + row * H + offs, q, mask=mask)
+    tl.store(s_ptr + row, scale)
+
+
+@triton.jit
+def _swiglu_quant_fp8_fwd_kernel(
+    gu_ptr,
+    gu_q_ptr,
+    gu_s_ptr,
+    out_q_ptr,
+    out_s_ptr,
+    W: tl.constexpr,
+    gate_cap,
+    up_cap,
+    inv_gate,
+    inv_up,
+    BLOCK_W: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_W)
+    mask = offs < W
+    base = row * (2 * W)
+    g = tl.load(gu_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(gu_ptr + base + W + offs, mask=mask, other=0.0).to(tl.float32)
+
+    # Save gate_up in FP8 (180 MiB instead of 360 MiB/layer)
+    gu_amax = tl.maximum(tl.max(tl.abs(g), axis=0), tl.max(tl.abs(u), axis=0))
+    gu_scale = tl.maximum(gu_amax / 448.0, 1e-12)
+    inv_gu_s = 1.0 / gu_scale
+    tl.store(gu_q_ptr + base + offs, tl.clamp(g * inv_gu_s, -448.0, 448.0).to(gu_q_ptr.dtype.element_ty), mask=mask)
+    tl.store(gu_q_ptr + base + W + offs, tl.clamp(u * inv_gu_s, -448.0, 448.0).to(gu_q_ptr.dtype.element_ty), mask=mask)
+    tl.store(gu_s_ptr + row, gu_scale)
+
+    # Softcapped SwiGLU -> FP8 output for down_proj
+    tg = tanh(g * inv_gate)
+    tu = tanh(u * inv_up)
+    sig = tl.div_rn(1.0, 1.0 + exp(-g))
+    y = (tg * gate_cap * sig) * (tu * up_cap)
+    y_masked = tl.where(mask, y, 0.0)
+    y_amax = tl.max(tl.abs(y_masked), axis=0)
+    y_scale = tl.maximum(y_amax / 448.0, 1e-12)
+    tl.store(out_q_ptr + row * W + offs, tl.clamp(y / y_scale, -448.0, 448.0).to(out_q_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_s_ptr + row, y_scale)
+
+
+@triton.jit
+def _unpermute_bwd_quant_fp8_kernel(
+    grad_out_ptr,
+    exp_q_ptr,
+    exp_s_ptr,
+    weight_ptr,
+    tok_idx_ptr,
+    dexp_q_ptr,
+    dexp_s_ptr,
+    dweight_ptr,
+    H: tl.constexpr,
+    grad_out_stride,
+    WEIGHT_GRAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tok = tl.load(tok_idx_ptr + row).to(tl.int64)
+    w = tl.load(weight_ptr + row).to(tl.float32)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    grad = tl.load(grad_out_ptr + tok * grad_out_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    ge = grad * w
+    ge_masked = tl.where(mask, ge, 0.0)
+    amax = tl.max(tl.abs(ge_masked), axis=0)
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    tl.store(dexp_q_ptr + row * H + offs, tl.clamp(ge / scale, -448.0, 448.0).to(dexp_q_ptr.dtype.element_ty), mask=mask)
+    tl.store(dexp_s_ptr + row, scale)
+    if WEIGHT_GRAD:
+        yq = tl.load(exp_q_ptr + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+        ys = tl.load(exp_s_ptr + row).to(tl.float32)
+        dot = tl.sum(tl.where(mask, grad * (yq * ys), 0.0), axis=0)
+        tl.store(dweight_ptr + row, dot)
+
+
+@triton.jit
+def _swiglu_bwd_fp8_to_fp8_kernel(
+    gu_q_ptr,
+    gu_s_ptr,
+    dy_ptr,
+    dgu_q_ptr,
+    dgu_s_ptr,
+    W: tl.constexpr,
+    gate_cap,
+    up_cap,
+    inv_gate,
+    inv_up,
+    BLOCK_W: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_W)
+    mask = offs < W
+    base = row * (2 * W)
+    gu_s = tl.load(gu_s_ptr + row).to(tl.float32)
+    g = tl.load(gu_q_ptr + base + offs, mask=mask, other=0.0).to(tl.float32) * gu_s
+    u = tl.load(gu_q_ptr + base + W + offs, mask=mask, other=0.0).to(tl.float32) * gu_s
+    dy = tl.load(dy_ptr + row * W + offs, mask=mask, other=0.0).to(tl.float32)
+
+    tg = tanh(g * inv_gate)
+    tu = tanh(u * inv_up)
+    sig = tl.div_rn(1.0, 1.0 + exp(-g))
+    capped_g = tg * gate_cap
+    capped_u = tu * up_cap
+    activated = capped_g * sig
+    da = dy * capped_u
+    dg = (da * sig * gate_cap) * (1.0 - tg * tg) * inv_gate + (da * capped_g) * (1.0 - sig) * sig
+    du = (dy * activated * up_cap) * (1.0 - tu * tu) * inv_up
+
+    dg_m = tl.where(mask, dg, 0.0)
+    du_m = tl.where(mask, du, 0.0)
+    amax = tl.maximum(tl.max(tl.abs(dg_m), axis=0), tl.max(tl.abs(du_m), axis=0))
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    inv_s = 1.0 / scale
+    tl.store(dgu_q_ptr + base + offs, tl.clamp(dg * inv_s, -448.0, 448.0).to(dgu_q_ptr.dtype.element_ty), mask=mask)
+    tl.store(dgu_q_ptr + base + W + offs, tl.clamp(du * inv_s, -448.0, 448.0).to(dgu_q_ptr.dtype.element_ty), mask=mask)
+    tl.store(dgu_s_ptr + row, scale)
+
+
+class _FusedFP8InklingMoE(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        offs: torch.Tensor,
+        gate_up_w: torch.Tensor,
+        gate_up_ws: torch.Tensor,
+        down_w: torch.Tensor,
+        down_ws: torch.Tensor,
+        caps: tuple[float, float],
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        tokens_c = tokens.contiguous()
+        weights_c = sorted_weights.to(output_dtype).contiguous()
+        tok_idx_c = sorted_token_idx.contiguous()
+        inv_map_c = inv_map.contiguous()
+        offs_i32 = offs.to(torch.int32).contiguous()
+        n_sorted = tok_idx_c.shape[0]
+        H = tokens_c.shape[-1]
+        W = down_w.shape[1]
+
+        if n_sorted == 0:
+            out = torch.zeros((inv_map_c.shape[0], H), device=tokens.device, dtype=output_dtype)
+            ctx.empty = True
+            return out
+        ctx.empty = False
+
+        # 1. Fused gather + FP8 quant -> sorted_fp8 [M, H]
+        sorted_q = torch.empty((n_sorted, H), device=tokens.device, dtype=_FP8_DTYPE)
+        sorted_s = torch.empty((n_sorted,), device=tokens.device, dtype=torch.float32)
+        bh = triton.next_power_of_2(H)
+        _gather_quant_fp8_kernel[(n_sorted,)](
+            tokens_c, tok_idx_c, sorted_q, sorted_s, H=H, tok_stride_m=tokens_c.stride(0), BLOCK_H=bh, num_warps=(8 if bh >= 4096 else 4)
+        )
+
+        # 2. gate_up TMA FP8 Grouped GEMM -> gate_up [M, 2W]
+        gate_up = run_grouped_mm_fp8_prequant(sorted_q, sorted_s, gate_up_w, gate_up_ws, offs_i32, out_dtype=output_dtype)
+        del sorted_q, sorted_s
+
+        # 3. Fused SoftcappedSwiGLU -> swiglu_fp8 [M, W] + saved gate_up_fp8 [M, 2W]
+        gu_q = torch.empty((n_sorted, 2 * W), device=tokens.device, dtype=_FP8_DTYPE)
+        gu_s = torch.empty((n_sorted,), device=tokens.device, dtype=torch.float32)
+        sw_q = torch.empty((n_sorted, W), device=tokens.device, dtype=_FP8_DTYPE)
+        sw_s = torch.empty((n_sorted,), device=tokens.device, dtype=torch.float32)
+        bw = triton.next_power_of_2(W)
+        _swiglu_quant_fp8_fwd_kernel[(n_sorted,)](
+            gate_up,
+            gu_q,
+            gu_s,
+            sw_q,
+            sw_s,
+            W=W,
+            gate_cap=caps[0],
+            up_cap=caps[1],
+            inv_gate=1.0 / caps[0],
+            inv_up=1.0 / caps[1],
+            BLOCK_W=bw,
+            num_warps=(8 if bw >= 4096 else 4),
+        )
+        del gate_up
+
+        # 4. down TMA FP8 Grouped GEMM -> expert_out [M, H]
+        expert_out = run_grouped_mm_fp8_prequant(sw_q, sw_s, down_w, down_ws, offs_i32, out_dtype=output_dtype)
+        del sw_q, sw_s
+
+        # 5. Weighted unpermute -> out [N, H] + save expert_out in FP8 if weight_grad needed
+        out = gather_reduce_rows(expert_out, inv_map_c, weights_c)
+        weight_grad = ctx.needs_input_grad[1]
+        if weight_grad:
+            exp_q, exp_s = quant_row_fp8(expert_out)
+        else:
+            exp_q, exp_s = None, None
+        del expert_out
+
+        ctx.save_for_backward(
+            gu_q, gu_s, exp_q, exp_s, weights_c, tok_idx_c, inv_map_c, offs_i32, gate_up_w, gate_up_ws, down_w, down_ws
+        )
+        ctx.weight_grad = weight_grad
+        ctx.caps = caps
+        ctx.output_dtype = output_dtype
+        ctx.in_weight_dtype = sorted_weights.dtype
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if ctx.empty:
+            return (torch.zeros_like(grad_out), None, None, None, None, None, None, None, None, None, None)
+        (
+            gu_q, gu_s, exp_q, exp_s, weights_c, tok_idx_c, inv_map_c, offs_i32, gate_up_w, gate_up_ws, down_w, down_ws
+        ) = ctx.saved_tensors
+        grad_out_c = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
+        n_sorted = tok_idx_c.shape[0]
+        H = grad_out_c.shape[-1]
+        W = down_w.shape[1]
+
+        # 1. Fused unpermute backward + FP8 d_expert quant
+        dexp_q = torch.empty((n_sorted, H), device=grad_out.device, dtype=_FP8_DTYPE)
+        dexp_s = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32)
+        dweight = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32) if ctx.weight_grad else dexp_s
+        bh = triton.next_power_of_2(H)
+        _unpermute_bwd_quant_fp8_kernel[(n_sorted,)](
+            grad_out_c,
+            exp_q if ctx.weight_grad else dexp_q,
+            exp_s if ctx.weight_grad else dexp_s,
+            weights_c,
+            tok_idx_c,
+            dexp_q,
+            dexp_s,
+            dweight,
+            H=H,
+            grad_out_stride=grad_out_c.stride(0),
+            WEIGHT_GRAD=ctx.weight_grad,
+            BLOCK_H=bh,
+            num_warps=(8 if bh >= 4096 else 4),
+        )
+
+        # 2. down_proj backward (NT TMA FP8) -> d_swiglu [M, W]
+        d_swiglu = run_grouped_mm_fp8_prequant(
+            dexp_q, dexp_s, down_w.transpose(-2, -1), down_ws, offs_i32, out_dtype=ctx.output_dtype
+        )
+        del dexp_q, dexp_s
+
+        # 3. Fused SwiGLU backward (from FP8 gate_up) -> FP8 d_gate_up [M, 2W]
+        dgu_q = torch.empty((n_sorted, 2 * W), device=grad_out.device, dtype=_FP8_DTYPE)
+        dgu_s = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32)
+        bw = triton.next_power_of_2(W)
+        caps = ctx.caps
+        _swiglu_bwd_fp8_to_fp8_kernel[(n_sorted,)](
+            gu_q,
+            gu_s,
+            d_swiglu,
+            dgu_q,
+            dgu_s,
+            W=W,
+            gate_cap=caps[0],
+            up_cap=caps[1],
+            inv_gate=1.0 / caps[0],
+            inv_up=1.0 / caps[1],
+            BLOCK_W=bw,
+            num_warps=(8 if bw >= 4096 else 4),
+        )
+        del d_swiglu
+
+        # 4. gate_up_proj backward (NT TMA FP8) -> d_sorted [M, H]
+        d_sorted = run_grouped_mm_fp8_prequant(
+            dgu_q, dgu_s, gate_up_w.transpose(-2, -1), gate_up_ws, offs_i32, out_dtype=ctx.output_dtype
+        )
+        del dgu_q, dgu_s
+
+        # 5. Gather-reduce backward -> d_tokens [N, H]
+        d_tokens = gather_reduce_rows(d_sorted, inv_map_c)
+        del d_sorted
+        grad_w = dweight.to(ctx.in_weight_dtype) if ctx.weight_grad else None
+        return d_tokens, grad_w, None, None, None, None, None, None, None, None, None
+
+
+def fused_fp8_inkling_moe(
+    tokens: torch.Tensor,
+    sorted_weights: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    inv_map: torch.Tensor,
+    offs: torch.Tensor,
+    gate_up_w: torch.Tensor,
+    gate_up_ws: torch.Tensor,
+    down_w: torch.Tensor,
+    down_ws: torch.Tensor,
+    caps: tuple[float, float],
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    return _FusedFP8InklingMoE.apply(
+        tokens, sorted_weights, sorted_token_idx, inv_map, offs, gate_up_w, gate_up_ws, down_w, down_ws, caps, output_dtype
+    )
