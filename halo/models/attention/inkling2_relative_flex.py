@@ -211,13 +211,22 @@ def inkling2_relative_flex_attention(
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
     outputs, normalizers = [], []
+    # Per-row slicing gives every row its own SliceBackward. Each backward then materializes a full-batch zero
+    # gradient and accumulates it into the input. One split per input has a single combined backward instead. Keep
+    # the singleton case intact; it is already one row and has no repeated full-batch zero-fill to avoid.
+    row_views = (
+        tensor.split(1, dim=0) if batch > 1 else (tensor[0:1],) for tensor in (query, key, value, position_bias)
+    )
+    query_rows, key_rows, value_rows, bias_rows = row_views
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in enumerate(block_masks):
+        for query_row, key_row, value_row, bias_row, block_mask in zip(
+            query_rows, key_rows, value_rows, bias_rows, block_masks, strict=True
+        ):
             out, aux = _compiled_flex(
-                query[row : row + 1],
-                key[row : row + 1],
-                value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
+                query_row,
+                key_row,
+                value_row,
+                score_mod=_relative_score_mod(bias_row),
                 block_mask=block_mask,
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
