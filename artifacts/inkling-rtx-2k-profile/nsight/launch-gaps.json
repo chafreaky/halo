@@ -1,0 +1,24 @@
+{
+  "wall_ms": 1090.307239,
+  "gaps": 22922,
+  "api_matched_gaps": 22922,
+  "gap_split_ms": {
+    "before_correlated_api_started_ms": 440.65756499999793,
+    "after_correlated_api_started_ms": 51.479837999975956,
+    "after_last_traced_gpu_activity_ms": 1.275585
+  },
+  "largest_gap_ms": 75.960569,
+  "pre_launch_gap_ms_by_next_kernel": {
+    "vectorized_gather_kernel": 89.824877,
+    "vectorized_elementwise_kernel": 63.14632799999993,
+    "nvjet_sm120_tst_mma_16x128x128_2_16x16x128_tmaAB_alignCD4_splitK_TNNN": 46.16024999999997,
+    "_grouped_mm_kernel": 24.938792,
+    "nvjet_sm120_tst_mma_128x64x32_8_32x64x32_tmaAB_alignCD4_bz_NNNN": 21.106496000000003,
+    "unrolled_elementwise_kernel": 20.874236999999958,
+    "elementwise_kernel": 20.649841,
+    "Kernel2": 20.486355,
+    "_block_residual_fwd": 16.367954000000005,
+    "triton_tem_fused_flex_attention_0": 15.447780999999997
+  },
+  "method": "Gaps are in the union of kernels, copies, and memsets. For each next activity, time before its correlated launch API starts is counted separately. This is observed timing in a traced step, not a prediction of graph speedup."
+}

@@ -1,0 +1,142 @@
+{
+  "step": 6,
+  "wall_ms": 1090.307239,
+  "kernel_busy_union_ms": 593.798688,
+  "idle_vs_traced_kernels_copies_and_memsets_ms": 493.4129879999999,
+  "kernel_calls": 25060,
+  "summed_kernel_ms_by_family": {
+    "other Triton": 178.06719100000007,
+    "other CUDA kernels": 101.503022,
+    "FlexAttention": 98.72400599999999,
+    "block residual": 10.281939,
+    "grouped expert GEMM": 190.665089,
+    "other GEMM": 16.317538
+  },
+  "top_kernels": [
+    [
+      "_grouped_mm_kernel",
+      190.665089,
+      236
+    ],
+    [
+      "elementwise_kernel",
+      46.190899,
+      3264
+    ],
+    [
+      "triton_tem_fused_flex_attention_backward_mul_2",
+      43.469622,
+      48
+    ],
+    [
+      "vectorized_elementwise_kernel",
+      40.666514,
+      9113
+    ],
+    [
+      "triton_tem_fused_flex_attention_0",
+      37.357417,
+      82
+    ],
+    [
+      "Kernel2",
+      36.577763,
+      1062
+    ],
+    [
+      "unrolled_elementwise_kernel",
+      22.227713,
+      2754
+    ],
+    [
+      "magma_sgemmEx_kernel",
+      13.743806,
+      92
+    ],
+    [
+      "nvjet_sm120_tst_mma_192x192x64_2_48x96x64_tmaAB_alignCD4_bz_TNNN",
+      11.388407,
+      140
+    ],
+    [
+      "nvjet_sm120_tst_mma_128x208x64_2_32x104x64_tmaAB_alignCD4_bz_NNNN",
+      9.99682,
+      192
+    ],
+    [
+      "triton_poi_fused_flex_attention_backward_mul_3",
+      9.091572,
+      48
+    ],
+    [
+      "layer_norm_grad_input_kernel_vectorized",
+      8.666223,
+      403
+    ],
+    [
+      "_softcapped_swiglu_kernel",
+      8.65525,
+      118
+    ],
+    [
+      "vectorized_layer_norm_kernel",
+      6.934101,
+      636
+    ],
+    [
+      "CatArrayBatchedCopy_vectorized",
+      6.543729,
+      111
+    ],
+    [
+      "_block_residual_bwd",
+      6.339726,
+      88
+    ],
+    [
+      "_inkling2_message_gate_mix_bwd_kernel",
+      5.92652,
+      96
+    ],
+    [
+      "_gather_reduce_kernel",
+      5.696782,
+      118
+    ],
+    [
+      "nvjet_sm120_tst_mma_128x208x64_2_32x104x64_tmaAB_alignCD4_bz_TNNN",
+      5.489578,
+      70
+    ],
+    [
+      "triton_poi_fused_flex_attention_backward_mul_0",
+      5.073676,
+      48
+    ],
+    [
+      "nvjet_sm120_tst_mma_128x96x64_3_64x24x64_tmaAB_alignCD4_bz_TNNN",
+      4.604074,
+      140
+    ],
+    [
+      "reduce_kernel",
+      4.567468,
+      645
+    ],
+    [
+      "_weighted_unpermute_bwd_kernel",
+      4.303526,
+      48
+    ],
+    [
+      "nvjet_sm120_tst_mma_128x144x64_2_32x72x64_tmaAB_alignCD4_bz_NNNN",
+      4.00996,
+      48
+    ],
+    [
+      "_block_residual_fwd",
+      3.942213,
+      128
+    ]
+  ]
+}
