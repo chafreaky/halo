@@ -145,11 +145,11 @@ def _inkling2_message_gate_mix_fwd_kernel(
     message_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, message_row_stride, message_batch_stride)
     forget_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, forget_row_stride, forget_batch_stride)
     gain_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, gain_row_stride, gain_batch_stride)
-    hidden_value = tl.load(hidden_ptr + hidden_offsets, mask, other=0.0)
-    message_value = tl.load(message_ptr + message_offsets, mask, other=0.0)
+    hidden_value = tl.load(hidden_ptr + hidden_offsets, mask, other=0.0).to(tl.float32)
+    message_value = tl.load(message_ptr + message_offsets, mask, other=0.0).to(tl.float32)
     forget = libdevice.tanh(tl.load(forget_ptr + forget_offsets, mask, other=0.0).to(tl.float32))
     gain = libdevice.tanh(tl.load(gain_ptr + gain_offsets, mask, other=0.0).to(tl.float32))
-    tl.store(out_ptr + offsets, (1.0 - forget) * hidden_value + gain * message_value, mask)
+    tl.store(out_ptr + offsets, ((1.0 - forget) * hidden_value + gain * message_value).to(out_ptr.dtype.element_ty), mask)
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -185,16 +185,16 @@ def _inkling2_message_gate_mix_bwd_kernel(
     forget_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, forget_row_stride, forget_batch_stride)
     gain_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, gain_row_stride, gain_batch_stride)
     grad_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, grad_row_stride, grad_batch_stride)
-    hidden_value = tl.load(hidden_ptr + hidden_offsets, mask, other=0.0)
-    message_value = tl.load(message_ptr + message_offsets, mask, other=0.0)
+    hidden_value = tl.load(hidden_ptr + hidden_offsets, mask, other=0.0).to(tl.float32)
+    message_value = tl.load(message_ptr + message_offsets, mask, other=0.0).to(tl.float32)
     forget = libdevice.tanh(tl.load(forget_ptr + forget_offsets, mask, other=0.0).to(tl.float32))
     gain = libdevice.tanh(tl.load(gain_ptr + gain_offsets, mask, other=0.0).to(tl.float32))
-    grad = tl.load(grad_ptr + grad_offsets, mask, other=0.0)
-    tl.store(dhidden_ptr + offsets, grad * (1.0 - forget), mask)
-    tl.store(dmessage_ptr + offsets, grad * gain, mask)
+    grad = tl.load(grad_ptr + grad_offsets, mask, other=0.0).to(tl.float32)
+    tl.store(dhidden_ptr + offsets, (grad * (1.0 - forget)).to(dhidden_ptr.dtype.element_ty), mask)
+    tl.store(dmessage_ptr + offsets, (grad * gain).to(dmessage_ptr.dtype.element_ty), mask)
     # CUDA tanh_backward rounds 1 - y*y once. Keep the surrounding multiply unfused.
-    tl.store(dforget_ptr + offsets, grad * (-hidden_value) * libdevice.fma(-forget, forget, 1.0), mask)
-    tl.store(dgain_ptr + offsets, grad * message_value * libdevice.fma(-gain, gain, 1.0), mask)
+    tl.store(dforget_ptr + offsets, (grad * (-hidden_value) * libdevice.fma(-forget, forget, 1.0)).to(dforget_ptr.dtype.element_ty), mask)
+    tl.store(dgain_ptr + offsets, (grad * message_value * libdevice.fma(-gain, gain, 1.0)).to(dgain_ptr.dtype.element_ty), mask)
 
 
 def _message_gate_layout(value: torch.Tensor) -> tuple[int, int, int] | None:
@@ -400,7 +400,7 @@ def inkling2_message_gate_mix(
         or torch._C._are_functorch_transforms_active()
         or any(type(value) is not torch.Tensor for value in values)
         or any(value.device.type != "cuda" for value in values)
-        or any(value.dtype != torch.float32 for value in values[:2])
+        or any(value.dtype not in (torch.float32, torch.bfloat16) for value in values[:2])
         or any(
             value.dtype not in ((torch.bfloat16, torch.float32) if projection_outputs else (torch.float32,))
             for value in values[2:]

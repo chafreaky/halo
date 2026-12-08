@@ -25,7 +25,7 @@ def _pack_pair_kernel(Left, Right, Out, N, Width, BLOCK: tl.constexpr):
     tl.store(Out + dst + Width, tl.load(Right + i, mask, other=0.0), mask)
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "l_row_stride", "l_batch_stride", "r_row_stride", "r_batch_stride", "rows_per_batch"])
 def _norm_pack_pair_fwd(
     Left_ptr,
     Right_ptr,
@@ -34,18 +34,26 @@ def _norm_pack_pair_fwd(
     InvRmsL_ptr,
     InvRmsR_ptr,
     rows,
+    l_row_stride,
+    l_batch_stride,
+    r_row_stride,
+    r_batch_stride,
+    rows_per_batch,
     eps,
     HAS_WEIGHT: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    batch = row // rows_per_batch
+    seq = row % rows_per_batch
     cols = tl.arange(0, BLOCK_H)
     mask = cols < WIDTH
-    base = row * WIDTH + cols
+    l_base = batch * l_batch_stride + seq * l_row_stride + cols
+    r_base = batch * r_batch_stride + seq * r_row_stride + cols
 
-    left = tl.load(Left_ptr + base, mask=mask, other=0.0).to(tl.float32)
-    right = tl.load(Right_ptr + base, mask=mask, other=0.0).to(tl.float32)
+    left = tl.load(Left_ptr + l_base, mask=mask, other=0.0).to(tl.float32)
+    right = tl.load(Right_ptr + r_base, mask=mask, other=0.0).to(tl.float32)
 
     inv_l = tl.rsqrt(tl.sum(left * left, 0) / WIDTH + eps)
     inv_r = tl.rsqrt(tl.sum(right * right, 0) / WIDTH + eps)
@@ -64,7 +72,7 @@ def _norm_pack_pair_fwd(
     tl.store(InvRmsR_ptr + row, inv_r)
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "l_row_stride", "l_batch_stride", "r_row_stride", "r_batch_stride", "rows_per_batch"])
 def _norm_pack_pair_bwd(
     Left_ptr,
     Right_ptr,
@@ -75,6 +83,11 @@ def _norm_pack_pair_bwd(
     GradLeft_ptr,
     GradRight_ptr,
     rows,
+    l_row_stride,
+    l_batch_stride,
+    r_row_stride,
+    r_batch_stride,
+    rows_per_batch,
     HAS_WEIGHT: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -82,16 +95,20 @@ def _norm_pack_pair_bwd(
     NEEDS_RIGHT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    batch = row // rows_per_batch
+    seq = row % rows_per_batch
     cols = tl.arange(0, BLOCK_H)
     mask = cols < WIDTH
-    base = row * WIDTH + cols
+    l_base = batch * l_batch_stride + seq * l_row_stride + cols
+    r_base = batch * r_batch_stride + seq * r_row_stride + cols
+    out_base = row * WIDTH + cols
     grad_base = row * (2 * WIDTH) + cols
 
     if HAS_WEIGHT:
         w = tl.load(Weight_ptr + cols, mask=mask, other=1.0).to(tl.float32)
 
     if NEEDS_LEFT:
-        left = tl.load(Left_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        left = tl.load(Left_ptr + l_base, mask=mask, other=0.0).to(tl.float32)
         inv_l = tl.load(InvRmsL_ptr + row)
         dy_l = tl.load(GradOut_ptr + grad_base, mask=mask, other=0.0).to(tl.float32)
         if HAS_WEIGHT:
@@ -99,10 +116,10 @@ def _norm_pack_pair_bwd(
         norm_l = left * inv_l
         proj_l = tl.sum(dy_l * norm_l, 0) / WIDTH
         dx_l = inv_l * (dy_l - norm_l * proj_l)
-        tl.store(GradLeft_ptr + base, dx_l, mask=mask)
+        tl.store(GradLeft_ptr + out_base, dx_l.to(GradLeft_ptr.dtype.element_ty), mask=mask)
 
     if NEEDS_RIGHT:
-        right = tl.load(Right_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        right = tl.load(Right_ptr + r_base, mask=mask, other=0.0).to(tl.float32)
         inv_r = tl.load(InvRmsR_ptr + row)
         dy_r = tl.load(GradOut_ptr + grad_base + WIDTH, mask=mask, other=0.0).to(tl.float32)
         if HAS_WEIGHT:
@@ -110,7 +127,7 @@ def _norm_pack_pair_bwd(
         norm_r = right * inv_r
         proj_r = tl.sum(dy_r * norm_r, 0) / WIDTH
         dx_r = inv_r * (dy_r - norm_r * proj_r)
-        tl.store(GradRight_ptr + base, dx_r, mask=mask)
+        tl.store(GradRight_ptr + out_base, dx_r.to(GradRight_ptr.dtype.element_ty), mask=mask)
 
 
 class _PackPair(torch.autograd.Function):
@@ -132,6 +149,7 @@ class _NormPackPair(torch.autograd.Function):
     def forward(ctx, left: torch.Tensor, right: torch.Tensor, weight: torch.Tensor | None, eps: float):
         width = left.shape[-1]
         rows = left.numel() // width
+        rows_per_batch = left.shape[1]
         out = left.new_empty((*left.shape[:-1], 2 * width), dtype=torch.bfloat16)
         inv_l = torch.empty((rows,), device=left.device, dtype=torch.float32)
         inv_r = torch.empty((rows,), device=left.device, dtype=torch.float32)
@@ -140,8 +158,23 @@ class _NormPackPair(torch.autograd.Function):
         block_h = triton.next_power_of_2(width)
         with torch.cuda.device(left.device):
             _norm_pack_pair_fwd[(rows,)](
-                left, right, w_t, out, inv_l, inv_r, rows, float(eps),
-                HAS_WEIGHT=has_weight, WIDTH=width, BLOCK_H=block_h, num_warps=8,
+                left,
+                right,
+                w_t,
+                out,
+                inv_l,
+                inv_r,
+                rows,
+                left.stride(1),
+                left.stride(0),
+                right.stride(1),
+                right.stride(0),
+                rows_per_batch,
+                float(eps),
+                HAS_WEIGHT=has_weight,
+                WIDTH=width,
+                BLOCK_H=block_h,
+                num_warps=8,
             )
         ctx.save_for_backward(left, right, weight if has_weight else None, inv_l, inv_r)
         ctx.width = width
@@ -157,15 +190,33 @@ class _NormPackPair(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         width = ctx.width
         rows = left.numel() // width
-        dx_l = torch.empty_like(left) if needs_l else left
-        dx_r = torch.empty_like(right) if needs_r else right
+        rows_per_batch = left.shape[1]
+        dx_l = torch.empty(left.shape, device=left.device, dtype=left.dtype) if needs_l else left
+        dx_r = torch.empty(right.shape, device=right.device, dtype=right.dtype) if needs_r else right
         w_t = weight if ctx.has_weight else left
         block_h = triton.next_power_of_2(width)
         with torch.cuda.device(left.device):
             _norm_pack_pair_bwd[(rows,)](
-                left, right, w_t, inv_l, inv_r, grad_out, dx_l, dx_r, rows,
-                HAS_WEIGHT=ctx.has_weight, WIDTH=width, BLOCK_H=block_h,
-                NEEDS_LEFT=needs_l, NEEDS_RIGHT=needs_r, num_warps=8,
+                left,
+                right,
+                w_t,
+                inv_l,
+                inv_r,
+                grad_out,
+                dx_l,
+                dx_r,
+                rows,
+                left.stride(1),
+                left.stride(0),
+                right.stride(1),
+                right.stride(0),
+                rows_per_batch,
+                HAS_WEIGHT=ctx.has_weight,
+                WIDTH=width,
+                BLOCK_H=block_h,
+                NEEDS_LEFT=needs_l,
+                NEEDS_RIGHT=needs_r,
+                num_warps=8,
             )
         return dx_l if needs_l else None, dx_r if needs_r else None, None, None
 
@@ -178,14 +229,14 @@ def pack_gate_pair(left, right, dtype):
         or type(right) is not torch.Tensor
         or not left.is_cuda
         or left.device != right.device
-        or left.dtype != torch.float32
-        or right.dtype != torch.float32
+        or left.dtype not in (torch.float32, torch.bfloat16)
+        or right.dtype not in (torch.float32, torch.bfloat16)
         or dtype != torch.bfloat16
         or left.ndim != 3
         or not left.numel()
         or left.shape != right.shape
-        or not left.is_contiguous()
-        or not right.is_contiguous()
+        or left.stride(-1) != 1
+        or right.stride(-1) != 1
         or torch.is_inference_mode_enabled()
         or torch.jit.is_tracing()
         or torch._C._are_functorch_transforms_active()
@@ -211,14 +262,14 @@ def fused_norm_pack_pair(
         or type(right) is not torch.Tensor
         or not left.is_cuda
         or left.device != right.device
-        or left.dtype != torch.float32
-        or right.dtype != torch.float32
+        or left.dtype not in (torch.float32, torch.bfloat16)
+        or right.dtype not in (torch.float32, torch.bfloat16)
         or dtype != torch.bfloat16
         or left.ndim != 3
         or not left.numel()
         or left.shape != right.shape
-        or not left.is_contiguous()
-        or not right.is_contiguous()
+        or left.stride(-1) != 1
+        or right.stride(-1) != 1
         or (weight is not None and (weight.requires_grad or not weight.is_cuda or weight.shape != (left.shape[-1],)))
         or torch.is_inference_mode_enabled()
         or torch.jit.is_tracing()

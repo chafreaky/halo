@@ -197,7 +197,7 @@ class _BlockResidual(torch.autograd.Function):
         n_blocks = block_states.shape[-2]
         q_flat = query.reshape(-1, hidden).contiguous()
         num_q = q_flat.shape[0]
-        out = torch.empty((rows, num_q, hidden), device=partial_block_states.device, dtype=torch.float32)
+        out = torch.empty((rows, num_q, hidden), device=partial_block_states.device, dtype=partial_block_states.dtype)
         lse = torch.empty((rows, num_q), device=partial_block_states.device, dtype=torch.float32)
         block_h = triton.next_power_of_2(hidden)
         _block_residual_mq_fwd[(rows, num_q)](
@@ -253,7 +253,7 @@ class _BlockResidual(torch.autograd.Function):
         rows = partial_block_states.numel() // ctx.hidden
         n_blocks = block_states.shape[-2]
         grad_output = grad_output.contiguous().view(rows, ctx.num_q, ctx.hidden)
-        grad_dot_out = (grad_output.float() * out).sum(dim=-1).contiguous()
+        grad_dot_out = (grad_output.float() * out.float()).sum(dim=-1).contiguous()
         grad_blocks = torch.empty_like(block_states) if ctx.needs_block else block_states
         grad_partial = torch.empty_like(partial_block_states) if ctx.needs_partial else partial_block_states
         if ctx.needs_block or ctx.needs_partial:
@@ -293,7 +293,7 @@ class _MessageResidual(torch.autograd.Function):
         rows = stacked_states.numel() // (n_blocks * hidden)
         q_flat = queries.reshape(-1, hidden).contiguous()
         num_q = q_flat.shape[0]
-        out = torch.empty((rows, num_q, hidden), device=stacked_states.device, dtype=torch.float32)
+        out = torch.empty((rows, num_q, hidden), device=stacked_states.device, dtype=stacked_states.dtype)
         lse = torch.empty((rows, num_q), device=stacked_states.device, dtype=torch.float32)
         block_h = triton.next_power_of_2(hidden)
         _message_residual_fwd[(rows, num_q)](
@@ -323,7 +323,7 @@ class _MessageResidual(torch.autograd.Function):
         n_blocks = stacked_states.shape[-2]
         rows = stacked_states.numel() // (n_blocks * hidden)
         grad_output = grad_output.contiguous().view(rows, ctx.num_q, hidden)
-        grad_dot_out = (grad_output.float() * out).sum(dim=-1).contiguous()
+        grad_dot_out = (grad_output.float() * out.float()).sum(dim=-1).contiguous()
         grad_stacked = torch.empty_like(stacked_states)
         _message_residual_bwd[(rows, n_blocks)](
             stacked_states,
@@ -389,7 +389,7 @@ def fused_message_attention_residual(stacked_states, queries):
         return None
     if queries.requires_grad or queries.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return None
-    if stacked_states.dtype != torch.float32 or not stacked_states.is_contiguous():
+    if stacked_states.dtype not in (torch.float32, torch.bfloat16) or not stacked_states.is_contiguous():
         return None
     if stacked_states.ndim < 2:
         return None

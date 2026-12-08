@@ -276,7 +276,8 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
-    hidden_states, message = hidden_states.float(), message.float()
+    if not (hidden_states.is_cuda and message.is_cuda and hidden_states.dtype == torch.bfloat16 and message.dtype == torch.bfloat16):
+        hidden_states, message = hidden_states.float(), message.float()
     gate_input = None
     if STAGE_GATE_PAIR and not _has_module_hooks(self.norm):
         norm_eps = getattr(self.norm, "eps", None)
@@ -345,7 +346,10 @@ def _has_module_hooks(module: nn.Module) -> bool:
 
 
 def _normalized_message_states(norm, block_states, partial_block_states, _versions=None):
-    return norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
+    out = norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
+    if block_states.is_cuda and block_states.dtype == torch.bfloat16:
+        return out.to(torch.bfloat16)
+    return out
 
 
 def _loop_message_scope(upstream, norm_forward):
