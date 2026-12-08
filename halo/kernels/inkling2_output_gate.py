@@ -12,33 +12,39 @@ FUSE_OUTPUT_GATE = env_flag("HALO_INKLING_OUTPUT_GATE")
 
 
 @triton.jit(do_not_specialize=["n"])
-def _output_gate_forward(logits, attention, output, n, BLOCK: tl.constexpr):
+def _output_gate_forward(logits, attention, sigmoid_table, output, n, BLOCK: tl.constexpr):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = index < n
-    gate = tl.sigmoid(tl.load(logits + index, mask, other=0.0).to(tl.float32))
+    bits = tl.load(logits + index, mask, other=0.0).to(tl.uint16, bitcast=True)
+    gate = tl.load(sigmoid_table + bits.to(tl.int32)).to(tl.float32)
     value = tl.load(attention + index, mask, other=0.0).to(tl.float32)
-    tl.store(output + index, (gate * value).to(output.dtype.element_ty), mask)
+    tl.store(output + index, (value * gate).to(output.dtype.element_ty), mask)
 
 
 @triton.jit(do_not_specialize=["n"])
-def _output_gate_backward(logits, attention, grad_output, grad_logits, grad_attention, n, BLOCK: tl.constexpr):
+def _output_gate_backward(
+    logits, attention, sigmoid_table, grad_output, grad_logits, grad_attention, n, BLOCK: tl.constexpr
+):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = index < n
-    gate = tl.sigmoid(tl.load(logits + index, mask, other=0.0).to(tl.float32))
+    bits = tl.load(logits + index, mask, other=0.0).to(tl.uint16, bitcast=True)
+    gate = tl.load(sigmoid_table + bits.to(tl.int32)).to(tl.float32)
     value = tl.load(attention + index, mask, other=0.0).to(tl.float32)
     grad = tl.load(grad_output + index, mask, other=0.0).to(tl.float32)
-    tl.store(grad_logits + index, (grad * value * gate * (1.0 - gate)).to(grad_logits.dtype.element_ty), mask)
+    sigmoid_grad = ((grad * value) * (1.0 - gate)) * gate
+    tl.store(grad_logits + index, sigmoid_grad.to(grad_logits.dtype.element_ty), mask)
     tl.store(grad_attention + index, (grad * gate).to(grad_attention.dtype.element_ty), mask)
 
 
 class _OutputGate(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, attention: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    def forward(ctx, attention: torch.Tensor, logits: torch.Tensor, sigmoid_table: torch.Tensor) -> torch.Tensor:
         output = torch.empty_like(attention)
         _output_gate_forward[(triton.cdiv(attention.numel(), 256),)](
-            logits, attention, output, attention.numel(), BLOCK=256, enable_fp_fusion=False
+            logits, attention, sigmoid_table, output, attention.numel(), BLOCK=256, enable_fp_fusion=False
         )
         ctx.save_for_backward(attention, logits)
+        ctx.sigmoid_table = sigmoid_table
         return output
 
     @staticmethod
@@ -47,13 +53,15 @@ class _OutputGate(torch.autograd.Function):
         if torch.is_grad_enabled():
             gate = torch.sigmoid(logits.float())
             grad = grad_output.float()
-            return (grad * gate).to(attention.dtype), (grad * attention.float() * gate * (1.0 - gate)).to(logits.dtype)
+            sigmoid_grad = ((grad * attention.float()) * (1.0 - gate)) * gate
+            return (grad * gate).to(attention.dtype), sigmoid_grad.to(logits.dtype), None
 
         grad_attention = torch.empty_like(attention)
         grad_logits = torch.empty_like(logits)
         _output_gate_backward[(triton.cdiv(attention.numel(), 256),)](
             logits,
             attention,
+            ctx.sigmoid_table,
             grad_output.contiguous(),
             grad_logits,
             grad_attention,
@@ -61,14 +69,16 @@ class _OutputGate(torch.autograd.Function):
             BLOCK=256,
             enable_fp_fusion=False,
         )
-        return grad_attention, grad_logits
+        return grad_attention, grad_logits, None
 
 
 def _eager_output_gate(attention: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
     return (attention.float() * torch.sigmoid(logits.float())).to(attention.dtype)
 
 
-def inkling2_loop_output_gate(attention: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+def inkling2_loop_output_gate(
+    attention: torch.Tensor, logits: torch.Tensor, sigmoid_table: torch.Tensor | None = None
+) -> torch.Tensor:
     """Compute ``(attention.float() * sigmoid(logits.float())).to(attention.dtype)`` on supported CUDA rows."""
     if (
         not FUSE_OUTPUT_GATE
@@ -91,15 +101,26 @@ def inkling2_loop_output_gate(attention: torch.Tensor, logits: torch.Tensor) -> 
         or not logits.is_contiguous()
         or torch.is_inference(attention)
         or torch.is_inference(logits)
+        or type(sigmoid_table) is not torch.Tensor
+        or sigmoid_table.device != attention.device
+        or sigmoid_table.dtype != torch.float32
+        or sigmoid_table.shape != (65536,)
+        or not sigmoid_table.is_contiguous()
+        or torch.is_inference(sigmoid_table)
     ):
         return _eager_output_gate(attention, logits)
-    return _OutputGate.apply(attention, logits)
+    return _OutputGate.apply(attention, logits, sigmoid_table)
 
 
-def warm_inkling2_loop_output_gate(device: torch.device) -> None:
-    """Compile forward and first-order backward for the bf16 gate at model load."""
+def warm_inkling2_loop_output_gate(device: torch.device) -> torch.Tensor | None:
+    """Build the exact bf16-input sigmoid table and warm both gate directions on the current stream."""
     if device.type != "cuda":
-        return
-    attention = torch.zeros((1, 17, 3072), device=device, dtype=torch.bfloat16, requires_grad=True)
-    logits = torch.zeros_like(attention, requires_grad=True)
-    inkling2_loop_output_gate(attention, logits).sum().backward()
+        return None
+    with torch.cuda.device(device), torch.inference_mode(False), torch.enable_grad():
+        bits = torch.arange(65536, device=device, dtype=torch.int32).to(torch.uint16)
+        sigmoid_table = torch.sigmoid(bits.view(torch.bfloat16).float()).detach()
+        attention = torch.zeros((1, 17, 3072), device=device, dtype=torch.bfloat16, requires_grad=True)
+        logits = torch.zeros_like(attention, requires_grad=True)
+        inkling2_loop_output_gate(attention, logits, sigmoid_table).sum().backward()
+        torch.cuda.current_stream(device).synchronize()
+    return sigmoid_table

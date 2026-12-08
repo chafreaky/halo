@@ -44,6 +44,7 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 UPSTREAM_LOOP_GATED_OUTPUT_FORWARD = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection.forward
+_OUTPUT_GATE_SIGMOID_LUT = "_halo_inkling2_loop_output_gate_sigmoid_lut"
 
 _EXPERT_SOFTCAP_FORWARDS = {
     cls: cls.forward
@@ -70,10 +71,19 @@ def _has_module_hooks(module):
 
 def _warm_loop_output_gate(model: nn.Module) -> None:
     projection = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection
+    by_device = {}
     for module in model.modules():
         if isinstance(module, projection):
-            warm_inkling2_loop_output_gate(module.gate_proj.weight.device)
-            return
+            by_device.setdefault(module.gate_proj.weight.device, []).append(module)
+    for device, modules in by_device.items():
+        sigmoid_table = warm_inkling2_loop_output_gate(device)
+        if sigmoid_table is None:
+            continue
+        for module in modules:
+            if _OUTPUT_GATE_SIGMOID_LUT in module._buffers:
+                setattr(module, _OUTPUT_GATE_SIGMOID_LUT, sigmoid_table)
+            else:
+                module.register_buffer(_OUTPUT_GATE_SIGMOID_LUT, sigmoid_table, persistent=False)
 
 
 def _loop_gated_output_forward(self, attn_output, hidden_states):
@@ -85,7 +95,8 @@ def _loop_gated_output_forward(self, attn_output, hidden_states):
     ):
         return UPSTREAM_LOOP_GATED_OUTPUT_FORWARD(self, attn_output, hidden_states)
     gate_logits = self.gate_proj(hidden_states)
-    return self.linear(inkling2_loop_output_gate(attn_output, gate_logits))
+    sigmoid_table = getattr(self, _OUTPUT_GATE_SIGMOID_LUT, None)
+    return self.linear(inkling2_loop_output_gate(attn_output, gate_logits, sigmoid_table))
 
 
 def _expert_caps(activation):

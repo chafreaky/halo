@@ -57,8 +57,9 @@ def test_enabled_path_keeps_both_projection_module_calls(monkeypatch):
     monkeypatch.setattr(Inkling2LoopGatedOutputProjection, "forward", inkling2.UPSTREAM_LOOP_GATED_OUTPUT_FORWARD)
     calls = []
 
-    def fused(attention, logits):
+    def fused(attention, logits, sigmoid_table):
         calls.append((attention, logits))
+        assert sigmoid_table is None
         return (attention.float() * torch.sigmoid(logits.float())).to(attention.dtype)
 
     monkeypatch.setattr(inkling2, "inkling2_loop_output_gate", fused)
