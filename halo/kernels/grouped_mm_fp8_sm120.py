@@ -473,11 +473,14 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     if use_mxfp4_bwd or use_mxfp4_gu_fwd:
         from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4_weights_mse  # noqa: PLC0415
 
+    moe_modules = [m for m in model.modules() if hasattr(m, "_expert_base_proj")]
+    n_moe = len(moe_modules)
+    # Keep outer sensitive layers in FP8 forward; middle ~67% use MSE-optimal MXFP4 gate_up forward.
+    edge_fp8 = max(1, n_moe // 6)
     quantized = 0
     freed_bytes = 0
-    for module in model.modules():
-        if not hasattr(module, "_expert_base_proj"):
-            continue
+    for moe_idx, module in enumerate(moe_modules):
+        allow_mxfp4_gu = use_mxfp4_gu_fwd and (edge_fp8 <= moe_idx < n_moe - edge_fp8)
         for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
             param = getattr(module, attr, None)
             if (
@@ -494,7 +497,7 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                 E, K, N = w.shape
                 scales = (w.abs().amax(dim=(1, 2)).float() / _FP8_MAX).clamp_min(1e-12).contiguous()
                 fwd_q = fwd_s = bwd_q = bwd_s = None
-                if use_mxfp4_gu_fwd and attr == "gate_up_proj" and K % 128 == 0 and N % 128 == 0:
+                if allow_mxfp4_gu and attr == "gate_up_proj" and K % 128 == 0 and N % 128 == 0:
                     w_fwd_t = w.transpose(1, 2).contiguous()
                     fwd_q, fwd_s = quant_mxfp4_weights_mse(w_fwd_t.view(E * N, K))
                     fwd_q = fwd_q.view(E, N, K // 2).contiguous()
