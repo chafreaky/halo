@@ -1,0 +1,62 @@
+✓ Initialized. View run at 
+https://modal.com/apps/chafik-boukhalfa-72581/main/ap-tdQNWA4zCXnKH1Ph99SyBe
+✓ Created objects.
+├── ✓ Uploaded 
+│   /Users/chafreaky/Documents/Codex/2026-12-02/us/work/rtx_head_cpu_tests.py
+└── ✓ Created Function suite.
+/var/folders/q9/b9m8ygds55j006pp64bvbp100000gn/T/halo-rtx-bundle-cgu3n81q/candidate.bundle is okay
+The bundle contains this ref:
+06577d77e3241c22db484c53f147cb56884d3e8c HEAD
+The bundle requires this ref:
+d18283633f241412d888c2d9a3c3858698be38bd 
+The bundle uses this hash algorithm: sha1
+Running: git init /tmp/halo-cpu-tests
+hint: Using 'master' as the name for the initial branch. This default branch name
+hint: is subject to change. To configure the initial branch name to use in all
+hint: of your new repositories, which will suppress this warning, call:
+hint: 
+hint:   git config --global init.defaultBranch <name>
+hint: 
+hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+hint: 'development'. The just-created branch can be renamed via this command:
+hint: 
+hint:   git branch -m <name>
+Initialized empty Git repository in /tmp/halo-cpu-tests/.git/
+Running: git remote add halo https://github.com/whitecircle/halo.git
+Running: git fetch --no-tags halo d18283633f241412d888c2d9a3c3858698be38bd
+From https://github.com/whitecircle/halo
+ * branch              d18283633f241412d888c2d9a3c3858698be38bd -> FETCH_HEAD
+Running: git fetch --no-tags /tmp/halo-rtx-received-0wfesgko/candidate.bundle HEAD
+From /tmp/halo-rtx-received-0wfesgko/candidate.bundle
+ * branch              HEAD       -> FETCH_HEAD
+Running: git checkout --detach 06577d77e3241c22db484c53f147cb56884d3e8c
+HEAD is now at 06577d77 Share the biased attention warmup across matching signatures
+Running: /usr/bin/python -m pytest -q tests/cpu/models/test_inkling2_relative_flex.py tests/cpu/models/test_inkling2_relative_flex_batch.py
+Running 42 items in this shard
+..........................................                               [100%]
+=============================== warnings summary ===============================
+../../usr/local/lib/python3.12/dist-packages/torchao/dtypes/uintx/__init__.py:1
+  /usr/local/lib/python3.12/dist-packages/torchao/dtypes/uintx/__init__.py:1: DeprecationWarning: Importing from torchao.dtypes.uintx.dyn_int8_act_int4_wei_cpu_layout is deprecated. Please use 'from torchao.prototype.dtypes import Int8DynamicActInt4WeightCPULayout' instead. This import path will be removed in a future release of torchao. See https://github.com/pytorch/ao/issues/2752 for more details.
+    from .dyn_int8_act_int4_wei_cpu_layout import (
+
+../../usr/local/lib/python3.12/dist-packages/torchao/dtypes/uintx/__init__.py:22
+  /usr/local/lib/python3.12/dist-packages/torchao/dtypes/uintx/__init__.py:22: DeprecationWarning: Importing from torchao.dtypes.uintx.uintx_layout is deprecated. Please use 'from torchao.prototype.dtypes import UintxLayout, UintxTensor' instead. This import path will be removed in a future release of torchao. See https://github.com/pytorch/ao/issues/2752 for more details.
+    from .uintx_layout import (
+
+../../usr/local/lib/python3.12/dist-packages/torchao/dtypes/__init__.py:23
+  /usr/local/lib/python3.12/dist-packages/torchao/dtypes/__init__.py:23: DeprecationWarning: Importing BlockSparseLayout from torchao.dtypes is deprecated. Please use 'from torchao.prototype.dtypes import BlockSparseLayout' instead. This import path will be removed in a future torchao release. Please check issue: https://github.com/pytorch/ao/issues/2752 for more details. 
+    from .uintx.block_sparse_layout import BlockSparseLayout
+
+../../usr/local/lib/python3.12/dist-packages/torch/jit/_script.py:365: 14 warnings
+  /usr/local/lib/python3.12/dist-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+../../usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62
+  /usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
+    _cpu_device_warning()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+42 passed, 18 warnings in 128.22s (0:02:08)
+Stopping app - local entrypoint completed.
+✓ App completed. View run at 
+https://modal.com/apps/chafik-boukhalfa-72581/main/ap-tdQNWA4zCXnKH1Ph99SyBe
