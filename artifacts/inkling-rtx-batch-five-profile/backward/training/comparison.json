@@ -1,0 +1,62 @@
+{
+  "arms": {
+    "baseline": {
+      "rate": 3155.803983111245,
+      "median_step_ms": 3243.317544000007,
+      "peak_gib": 76.4289903640747,
+      "checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite": true,
+        "step1": true,
+        "loss_band": true,
+        "update": true
+      },
+      "calls": {
+        "((5, 2048, 4608), True)": 2400
+      },
+      "retention": [
+        [
+          "7",
+          "48",
+          "4"
+        ]
+      ]
+    },
+    "split_cast": {
+      "rate": 3174.366322206492,
+      "median_step_ms": 3227.9451065000158,
+      "peak_gib": 76.4289903640747,
+      "checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite": true,
+        "step1": true,
+        "loss_band": true,
+        "update": true
+      },
+      "calls": {
+        "((5, 2048, 4608), True)": 2400
+      },
+      "retention": [
+        [
+          "7",
+          "48",
+          "4"
+        ]
+      ]
+    }
+  },
+  "equal": {
+    "losses": true,
+    "grad_norms": true,
+    "batch_digests": true,
+    "layout_digests": true,
+    "stepped_parameters": true,
+    "data_verification": true,
+    "order_verification": true
+  },
+  "ratio": 1.0058819683334534
+}
