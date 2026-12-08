@@ -173,32 +173,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            use_chunked_head = self._use_chunked_frozen_inkling_head(model, inputs, return_outputs)
-            installed_chunked_forward = use_chunked_head and self._install_inkling_chunked_forward(model)
-            use_chunked_head = use_chunked_head and installed_chunked_forward
-            if installed_chunked_forward:
-                inputs.setdefault("skip_logits", True)
-                inputs.setdefault("return_token_accuracy", True)
-            if use_chunked_head:
+            if self._use_chunked_frozen_inkling_head(
+                model, inputs, return_outputs
+            ) and self._install_inkling_chunked_forward(model):
+                inputs["skip_logits"] = True
+                inputs["return_token_accuracy"] = True
                 inputs["_halo_chunked_frozen_head_ce"] = True
-            elif self._is_inkling_loop_softcapped(model) and inputs.get("skip_logits") is True:
-                if installed_chunked_forward:
-                    # Liger's generic fused head refuses this softcap. Unsupported
-                    # execution paths explicitly retain logits and use native CE.
-                    inputs["skip_logits"] = False
-                else:
-                    # The upstream forward does not declare the Liger-only controls.
-                    try:
-                        base = base_transformers_model(model)
-                        has_skip_logits = "skip_logits" in inspect.signature(base.forward).parameters
-                    except (AttributeError, TypeError, ValueError):
-                        has_skip_logits = False
-                    if has_skip_logits:
-                        inputs["skip_logits"] = False
-                    else:
-                        inputs.pop("skip_logits", None)
-                    inputs.pop("return_token_accuracy", None)
-                    inputs.pop("use_token_scaling", None)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
                     self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
@@ -318,26 +298,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         """The backbone still runs its hooks. The root output and bypassed head modules change."""
         from halo.distributed.expert_parallel.deepep.capacity import _enter_hooked_forward, _leave_hooked_forward
 
-        if (base._backward_hooks or any(h is not _enter_hooked_forward for h in base._forward_pre_hooks.values())
-                or any(h is not _leave_hooked_forward for h in base._forward_hooks.values())):
+        if (
+            base._backward_hooks
+            or any(h is not _enter_hooked_forward for h in base._forward_pre_hooks.values())
+            or any(h is not _leave_hooked_forward for h in base._forward_hooks.values())
+        ):
             return True
         modules = [base.get_output_embeddings(), getattr(base, "logit_softcap", None)]
         return any(
             module is not None and (module._forward_pre_hooks or module._forward_hooks or module._backward_hooks)
             for module in modules
-        )
-
-    @staticmethod
-    def _is_inkling_loop_softcapped(model) -> bool:
-        """Whether Liger skip-logits must fall back because its fused head drops Inkling's cap."""
-        try:
-            base = base_transformers_model(model)
-            transform = resolve_head_transform_spec(type(base)).transform(base.config)
-        except (AttributeError, TypeError, ValueError):
-            return False
-        return (
-            getattr(getattr(base, "config", None), "model_type", None) in {"inkling2_loop", "inkling2_loop_text"}
-            and transform.softcap is not None
         )
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:

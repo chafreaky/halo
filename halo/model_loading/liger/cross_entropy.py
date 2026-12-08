@@ -241,15 +241,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     self, transform, kept_hidden_states, labels, shift_labels, kwargs
                 )
         else:
-            if getattr(self.config, "model_type", None) in {"inkling2_loop", "inkling2_loop_text"}:
-                # The pinned Inkling-2-Mini forward rounds the output projection
-                # in the head dtype, then upcasts before softcapping.
-                logits = self.lm_head(kept_hidden_states).float()
-                if transform.vocab_size is not None:
-                    logits = logits[..., : transform.vocab_size]
-                logits = transform.scale_logits(logits)
-            else:
-                logits = transform.project(self.lm_head, kept_hidden_states)
+            logits = transform.project(self.lm_head, kept_hidden_states)
             if fp32_logits:
                 logits = logits.float()
             if labels is not None or shift_labels is not None:
