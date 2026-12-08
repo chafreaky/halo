@@ -4,11 +4,13 @@ metrics, folded across the world once per log."""
 import inspect
 import logging
 from functools import cached_property
+from types import MethodType
 from typing import ClassVar
 
 import datasets
 import torch
 from transformers import Trainer
+from transformers.loss.loss_utils import ForCausalLMLoss
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
@@ -16,6 +18,7 @@ from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.head_transform import resolve_head_transform_spec
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -90,6 +93,9 @@ def _record_loss_metrics(
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+        entropy = getattr(outputs, "chunked_loss_buffer_entropy", None)
+        if entropy is not None:
+            metrics.fraction("entropy", entropy * tokens, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
@@ -167,6 +173,31 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            installed_chunked_forward = self._install_inkling_chunked_forward(model, inputs, return_outputs)
+            if installed_chunked_forward:
+                inputs.setdefault("skip_logits", True)
+                inputs.setdefault("return_token_accuracy", True)
+            use_chunked_head = self._use_chunked_frozen_inkling_head(model, inputs, return_outputs)
+            if use_chunked_head:
+                inputs["_halo_chunked_frozen_head_ce"] = True
+            elif self._is_inkling_loop_softcapped(model) and inputs.get("skip_logits") is True:
+                if installed_chunked_forward:
+                    # Liger's generic fused head refuses this softcap. Unsupported
+                    # execution paths explicitly retain logits and use native CE.
+                    inputs["skip_logits"] = False
+                else:
+                    # The upstream forward does not declare the Liger-only controls.
+                    try:
+                        base = base_transformers_model(model)
+                        has_skip_logits = "skip_logits" in inspect.signature(base.forward).parameters
+                    except (AttributeError, TypeError, ValueError):
+                        has_skip_logits = False
+                    if has_skip_logits:
+                        inputs["skip_logits"] = False
+                    else:
+                        inputs.pop("skip_logits", None)
+                    inputs.pop("return_token_accuracy", None)
+                    inputs.pop("use_token_scaling", None)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
                     self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
@@ -177,6 +208,180 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
         return (loss, outputs) if return_outputs else loss
+
+    def _use_chunked_frozen_inkling_head(self, model, inputs, return_outputs: bool) -> bool:
+        """The exact opt-in-by-execution-path gate for chunked Inkling-2-Mini train CE."""
+        if (
+            return_outputs
+            or not model.training
+            or self.parallelism_config.is_cp_mode
+            or self._pp_runner is not None
+            or self.get_tp_size() != 1
+            or self.aux_loss_enabled
+            or self.label_smoother is not None
+            or self.compute_loss_func is not None
+            or getattr(self.args, "loss_type", "nll") != "nll"
+            or getattr(self.args, "label_smoothing_factor", 0.0) != 0.0
+            or inputs.get("labels") is None
+            or inputs.get("input_ids") is None
+            or not torch.is_tensor(inputs.get("labels"))
+            or not torch.is_tensor(inputs.get("input_ids"))
+            or inputs["labels"].ndim != 2
+            or inputs["labels"].shape != inputs["input_ids"].shape
+            or inputs.get("skip_logits") is not True
+            or inputs.get("use_token_scaling", False)
+            or inputs.get("output_router_logits", False)
+            or set(inputs)
+            - {
+                "input_ids",
+                "attention_mask",
+                "position_ids",
+                "labels",
+                "use_cache",
+                "skip_logits",
+                "return_token_accuracy",
+                "use_token_scaling",
+            }
+        ):
+            return False
+        try:
+            base = base_transformers_model(model)
+            head = base.get_output_embeddings()
+            transform = resolve_head_transform_spec(type(base)).transform(base.config)
+            forward_parameters = inspect.signature(base.forward).parameters
+        except (AttributeError, TypeError, ValueError):
+            return False
+        config = getattr(base, "config", None)
+        if getattr(config, "model_type", None) not in {"inkling2_loop", "inkling2_loop_text"}:
+            return False
+        applied_liger = getattr(config, "_halo_liger_applied_config", None) or {}
+        if applied_liger.get("cross_entropy") is not True or applied_liger.get("fused_linear_cross_entropy"):
+            return False
+        if getattr(base, "loss_function", None) is not ForCausalLMLoss:
+            return False
+        if inputs["input_ids"].device.type != "cuda":
+            return False
+        if not isinstance(head, torch.nn.Linear) or type(head).forward is not torch.nn.Linear.forward:
+            return False
+        if (
+            head.weight.requires_grad
+            or head.bias is not None
+            or transform.hidden_scale is not None
+            or transform.logit_scale is not None
+            or transform.softcap is None
+            or transform.vocab_size != head.out_features
+        ):
+            return False
+        if not any(parameter.requires_grad and parameter is not head.weight for parameter in base.parameters()):
+            return False
+        if "_halo_chunked_frozen_head_ce" not in forward_parameters:
+            return False
+        if getattr(config, "output_router_logits", False):
+            return False
+        # Instrumented/custom model hooks can inspect or replace the logits, so
+        # leave those execution paths on the stock forward.
+        return not self._has_unsupported_model_hooks(base)
+
+    def _install_inkling_chunked_forward(self, model, inputs, return_outputs: bool) -> bool:
+        """Add an opt-in forward on this model instance only when Liger CE is installed."""
+        try:
+            base = base_transformers_model(model)
+            config = base.config
+            applied_liger = getattr(config, "_halo_liger_applied_config", None) or {}
+            if (
+                return_outputs
+                or not model.training
+                or self.parallelism_config.is_cp_mode
+                or self._pp_runner is not None
+                or self.get_tp_size() != 1
+                or self.aux_loss_enabled
+                or self.label_smoother is not None
+                or self.compute_loss_func is not None
+                or getattr(self.args, "loss_type", "nll") != "nll"
+                or getattr(self.args, "label_smoothing_factor", 0.0) != 0.0
+                or inputs.get("labels") is None
+                or inputs.get("input_ids") is None
+                or not torch.is_tensor(inputs.get("labels"))
+                or not torch.is_tensor(inputs.get("input_ids"))
+                or inputs["labels"].ndim != 2
+                or inputs["labels"].shape != inputs["input_ids"].shape
+                or inputs["input_ids"].device.type != "cuda"
+                or inputs.get("output_router_logits", False)
+                or set(inputs)
+                - {
+                    "input_ids",
+                    "attention_mask",
+                    "position_ids",
+                    "labels",
+                    "use_cache",
+                    "skip_logits",
+                    "return_token_accuracy",
+                    "use_token_scaling",
+                }
+                or getattr(config, "model_type", None) not in {"inkling2_loop", "inkling2_loop_text"}
+                or applied_liger.get("cross_entropy") is not True
+                or applied_liger.get("fused_linear_cross_entropy")
+                or getattr(base, "loss_function", None) is not ForCausalLMLoss
+            ):
+                return False
+            head = base.get_output_embeddings()
+            transform = resolve_head_transform_spec(type(base)).transform(config)
+            if (
+                not isinstance(head, torch.nn.Linear)
+                or type(head).forward is not torch.nn.Linear.forward
+                or head.weight.requires_grad
+                or head.bias is not None
+                or transform.hidden_scale is not None
+                or transform.logit_scale is not None
+                or transform.softcap is None
+                or transform.vocab_size != head.out_features
+                or getattr(config, "output_router_logits", False)
+                or self._has_unsupported_model_hooks(base)
+                or not any(parameter.requires_grad and parameter is not head.weight for parameter in base.parameters())
+            ):
+                return False
+            if "_halo_chunked_frozen_head_ce" in inspect.signature(base.forward).parameters:
+                return True
+            from halo.model_loading.liger.cross_entropy import build_lce_forward  # noqa: PLC0415
+
+            base.forward = MethodType(build_lce_forward(), base)
+            return True
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _has_unsupported_model_hooks(base) -> bool:
+        """Permit only the framework's input-grad hook required by reentrant LoRA checkpointing."""
+        try:
+            input_embedding = base.get_input_embeddings()
+        except (AttributeError, NotImplementedError):
+            input_embedding = None
+        for module in base.modules():
+            if module._forward_pre_hooks or module._backward_hooks:
+                return True
+            for hook in module._forward_hooks.values():
+                fn = getattr(hook, "__func__", hook)
+                standard_input_grad_hook = (
+                    module is input_embedding
+                    and getattr(fn, "__name__", None) == "make_inputs_require_grads"
+                    and getattr(fn, "__module__", "") in {"transformers.modeling_utils", "peft.utils.other"}
+                )
+                if not standard_input_grad_hook:
+                    return True
+        return False
+
+    @staticmethod
+    def _is_inkling_loop_softcapped(model) -> bool:
+        """Whether Liger skip-logits must fall back because its fused head drops Inkling's cap."""
+        try:
+            base = base_transformers_model(model)
+            transform = resolve_head_transform_spec(type(base)).transform(base.config)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return (
+            getattr(getattr(base, "config", None), "model_type", None) in {"inkling2_loop", "inkling2_loop_text"}
+            and transform.softcap is not None
+        )
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under

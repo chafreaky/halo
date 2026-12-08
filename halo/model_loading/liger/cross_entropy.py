@@ -15,6 +15,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.chunked_frozen_head_ce import chunked_frozen_head_cross_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -176,18 +177,29 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         skip_logits: bool | None = None,
+        _halo_chunked_frozen_head_ce: bool = False,
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
-        skip_logits, transform = _resolve_fused_scoring(
-            self, skip_logits, labels is not None or shift_labels is not None
-        )
+        if _halo_chunked_frozen_head_ce:
+            if not self.training or not skip_logits or labels is None or shift_labels is not None:
+                raise ValueError("chunked frozen-head CE is only valid for training with labels and skip_logits=True")
+            transform = resolve_head_transform_spec(type(self)).transform(self.config)
+        else:
+            skip_logits, transform = _resolve_fused_scoring(
+                self, skip_logits, labels is not None or shift_labels is not None
+            )
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
+
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None) if _halo_chunked_frozen_head_ce else None
+        if _halo_chunked_frozen_head_ce:
+            kwargs.pop("return_token_accuracy", None)
+            kwargs.pop("use_token_scaling", None)
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
@@ -204,11 +216,40 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         logits = loss = token_accuracy = None
         if skip_logits:
-            loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
-            )
+            if _halo_chunked_frozen_head_ce:
+                if (
+                    transform.hidden_scale is not None
+                    or transform.logit_scale is not None
+                    or transform.vocab_size != self.lm_head.weight.shape[0]
+                    or getattr(self.lm_head, "bias", None) is not None
+                    or self.lm_head.weight.requires_grad
+                ):
+                    raise ValueError("chunked frozen-head CE received an unsupported Inkling head transform")
+                if not kept_hidden_states.requires_grad:
+                    raise ValueError("chunked frozen-head CE requires trainable upstream parameters")
+                loss, chunked_entropy, token_accuracy = chunked_frozen_head_cross_entropy(
+                    kept_hidden_states,
+                    self.lm_head.weight.detach(),
+                    labels,
+                    softcap=transform.softcap,
+                    num_items_in_batch=num_items_in_batch,
+                    shift_labels=True,
+                    metric_semantics="liger_mutated_input",
+                )
+            else:
+                loss, token_accuracy = _fused_causal_lm_loss(
+                    self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                )
         else:
-            logits = transform.project(self.lm_head, kept_hidden_states)
+            if getattr(self.config, "model_type", None) in {"inkling2_loop", "inkling2_loop_text"}:
+                # The pinned Inkling-2-Mini forward rounds the output projection
+                # in the head dtype, then upcasts before softcapping.
+                logits = self.lm_head(kept_hidden_states).float()
+                if transform.vocab_size is not None:
+                    logits = logits[..., : transform.vocab_size]
+                logits = transform.scale_logits(logits)
+            else:
+                logits = transform.project(self.lm_head, kept_hidden_states)
             if fp32_logits:
                 logits = logits.float()
             if labels is not None or shift_labels is not None:
@@ -217,7 +258,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
-        return LigerMoeCausalLMOutputWithPast(
+        result = LigerMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=None,
             token_accuracy=token_accuracy,
@@ -227,6 +268,11 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             attentions=outputs.attentions,
             router_logits=getattr(outputs, "router_logits", None),
         )
+        if _halo_chunked_frozen_head_ce:
+            # _record_loss_metrics consumes this separately; the standalone
+            # primitive continues to expose true entropy by default.
+            result.chunked_loss_buffer_entropy = chunked_entropy
+        return result
 
     return lce_forward
 
