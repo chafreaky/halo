@@ -8,10 +8,10 @@ import torch.nn.functional as F
 from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.model_loading.liger.cross_entropy import build_lce_forward
-from halo.models.head_transform import resolve_head_transform_spec
-from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.sft import DistributedSFTTrainer, _record_loss_metrics
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 
 class _CudaMarkedTensor(torch.Tensor):
@@ -131,16 +131,15 @@ def test_training_forward_matches_native_loss_and_hidden_gradient_and_exposes_li
 
 def test_logits_fallback_preserves_native_inkling_projection_and_softcap():
     torch.manual_seed(3)
-    model = Inkling2LoopForCausalLM()
-    model.train()
-    base = base_transformers_model(model)
-    assert resolve_head_transform_spec(type(base)).transform(base.config).vocab_size == 17
-    assert "_halo_chunked_frozen_head_ce" in inspect.signature(base.forward).parameters
-    input_ids = torch.randint(0, 17, (1, 4))
-    output = model(input_ids=input_ids, skip_logits=False)
-    expected = model.lm_head(model.model.embed(input_ids)).float()
-    expected = torch.tanh(expected / 30.0) * 30.0
-    torch.testing.assert_close(output.logits, expected)
+    apply_inkling2_patches()
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).eval()
+    input_ids = torch.randint(3, 17, (1, 8))
+    with torch.no_grad():
+        native = model(input_ids=input_ids, use_cache=False)
+        assert _eligible_trainer()._install_inkling_chunked_forward(model)
+        dispatched = model(input_ids=input_ids, use_cache=False)
+    assert type(dispatched) is type(native)
+    torch.testing.assert_close(dispatched.logits, native.logits, rtol=0, atol=0)
 
 
 def test_execution_gate_requires_plain_frozen_head_and_loss_only_inputs():
