@@ -1,0 +1,21 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "packed-training-screen",
+  "gate_staging": true,
+  "block_residual": "1",
+  "fused_output_gate": true,
+  "fused_head_epilogue": true,
+  "gate_norm_pair": "0",
+  "l2_clip": "0",
+  "retained_layers": "1",
+  "base_commit": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "1e853f87f5e101324e970a035c1568f5e589a5d7",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "f2ce7f4257df1cd9c39b67dfb768bd9c35eab1666cce9175ecefce12022f23ef",
+  "candidate_bundle_bytes": 7819724,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "classification": "two real packed expert layers, one SFT step, retaining BF16 comparison weights"
+}
