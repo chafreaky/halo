@@ -182,7 +182,10 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
         # Keep differentiable replay for create_graph users. Otherwise the common unit-scale case returns the
         # forward-precomputed, already-normalized dX without a backward projection. The scalar item() check is one
         # per step, not one per chunk.
-        if not torch.is_grad_enabled() and float(grad_loss.detach().item()) == 1.0:
+        if not torch.is_grad_enabled() and (
+            (grad_loss.is_cuda and torch.cuda.is_current_stream_capturing())
+            or float(grad_loss.detach().item()) == 1.0
+        ):
             return precomputed_grad_hidden, None, None, None, None, None, None
 
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
