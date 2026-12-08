@@ -1,0 +1,21 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "grouped-tile-order",
+  "gate_staging": false,
+  "block_residual": "0",
+  "fused_output_gate": false,
+  "fused_head_epilogue": false,
+  "gate_norm_pair": "0",
+  "l2_clip": "0",
+  "retained_layers": "0",
+  "base_commit": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "917004c212d8aced2852dbab3fa0b5d0b778cc8f",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "265d1208576f2c968febfccd38d1cf94001bc6edb32e55c4fbc9f41e2e53f147",
+  "candidate_bundle_bytes": 7858740,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "classification": "Synthetic BF16 launch-order screen at the batch-five routed workload"
+}
