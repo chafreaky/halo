@@ -1,0 +1,338 @@
+[
+  {
+    "module": "base_model.model.model.language_model.layers.23",
+    "kind": "Inkling2LoopFullDecoderLayer",
+    "replay_ms": 3.0996479988098145,
+    "distinct_extra_saved_bytes": 539364480,
+    "storages": 88
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.22",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 2.663520097732544,
+    "distinct_extra_saved_bytes": 452238464,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.21",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 5.272287845611572,
+    "distinct_extra_saved_bytes": 452238464,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.20",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 5.569119930267334,
+    "distinct_extra_saved_bytes": 452238464,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.19",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 6.75600004196167,
+    "distinct_extra_saved_bytes": 452238464,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.18",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 5.455840110778809,
+    "distinct_extra_saved_bytes": 433355904,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.17",
+    "kind": "Inkling2LoopFullLoopDecoderLayer",
+    "replay_ms": 7.801216125488281,
+    "distinct_extra_saved_bytes": 652618880,
+    "storages": 112
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.16",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.437759876251221,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.15",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.4404802322387695,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.14",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.446368217468262,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.13",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.475071907043457,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.12",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.43833589553833,
+    "distinct_extra_saved_bytes": 556082304,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.11",
+    "kind": "Inkling2LoopFullLoopDecoderLayer",
+    "replay_ms": 7.7038397789001465,
+    "distinct_extra_saved_bytes": 614845568,
+    "storages": 112
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.10",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.443967819213867,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.9",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 8.824288368225098,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.8",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.5497918128967285,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.7",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.552576065063477,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.6",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.6163201332092285,
+    "distinct_extra_saved_bytes": 518317184,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.17",
+    "kind": "Inkling2LoopFullLoopDecoderLayer",
+    "replay_ms": 7.287807941436768,
+    "distinct_extra_saved_bytes": 652618880,
+    "storages": 112
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.16",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.314176082611084,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.15",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.33571195602417,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.14",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.450272083282471,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.13",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.5766401290893555,
+    "distinct_extra_saved_bytes": 574964864,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.12",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.433728218078613,
+    "distinct_extra_saved_bytes": 556082304,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.11",
+    "kind": "Inkling2LoopFullLoopDecoderLayer",
+    "replay_ms": 7.648575782775879,
+    "distinct_extra_saved_bytes": 614845568,
+    "storages": 112
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.10",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.468639850616455,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.9",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.394527912139893,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.8",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.416224002838135,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.7",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.488448143005371,
+    "distinct_extra_saved_bytes": 537199744,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.6",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 7.52243185043335,
+    "distinct_extra_saved_bytes": 518317184,
+    "storages": 108
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.17",
+    "kind": "Inkling2LoopFullLoopDecoderLayer",
+    "replay_ms": 5.783391952514648,
+    "distinct_extra_saved_bytes": 501591168,
+    "storages": 88
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.16",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.7129597663879395,
+    "distinct_extra_saved_bytes": 423910528,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.15",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.783679962158203,
+    "distinct_extra_saved_bytes": 423910528,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.14",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.785888195037842,
+    "distinct_extra_saved_bytes": 423910528,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.13",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.847487926483154,
+    "distinct_extra_saved_bytes": 423910528,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.12",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.764895915985107,
+    "distinct_extra_saved_bytes": 405027968,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.11",
+    "kind": "Inkling2LoopFullLoopDecoderLayer",
+    "replay_ms": 6.210271835327148,
+    "distinct_extra_saved_bytes": 463817856,
+    "storages": 88
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.10",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.796832084655762,
+    "distinct_extra_saved_bytes": 386145408,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.9",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.844768047332764,
+    "distinct_extra_saved_bytes": 386145408,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.8",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.838335990905762,
+    "distinct_extra_saved_bytes": 386145408,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.7",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.861504077911377,
+    "distinct_extra_saved_bytes": 386145408,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.6",
+    "kind": "Inkling2LoopSlidingLoopDecoderLayer",
+    "replay_ms": 5.768415927886963,
+    "distinct_extra_saved_bytes": 367262848,
+    "storages": 80
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.5",
+    "kind": "Inkling2LoopFullDecoderLayer",
+    "replay_ms": 6.417312145233154,
+    "distinct_extra_saved_bytes": 426044544,
+    "storages": 88
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.4",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 6.001535892486572,
+    "distinct_extra_saved_bytes": 338943104,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.3",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 5.974912166595459,
+    "distinct_extra_saved_bytes": 338943104,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.2",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 5.974016189575195,
+    "distinct_extra_saved_bytes": 338943104,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.1",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 5.982336044311523,
+    "distinct_extra_saved_bytes": 338943104,
+    "storages": 78
+  },
+  {
+    "module": "base_model.model.model.language_model.layers.0",
+    "kind": "Inkling2LoopSlidingDecoderLayer",
+    "replay_ms": 5.9297919273376465,
+    "distinct_extra_saved_bytes": 291722368,
+    "storages": 71
+  }
+]
