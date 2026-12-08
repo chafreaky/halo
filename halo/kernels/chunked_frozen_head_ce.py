@@ -8,11 +8,17 @@ Triton pass. Both paths preserve the low-precision head projection followed by f
 from __future__ import annotations
 
 import functools
+import logging
 
 import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag
+
+
+@functools.lru_cache(maxsize=1)
+def _log_fused_epilogue():
+    logging.getLogger(__name__).info("Using fused frozen-head gradient epilogue")
 
 
 def _liger_cross_entropy_sum_inplace(
@@ -95,6 +101,8 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
         if softcap is None or softcap <= 0:
             raise ValueError("softcap must be positive")
         fuse_epilogue = env_flag("HALO_INKLING_FROZEN_HEAD_FUSED_EPILOGUE")
+        if fuse_epilogue:
+            _log_fused_epilogue()
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         flat_labels = labels.reshape(-1)
         valid = flat_labels != -100
