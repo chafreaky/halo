@@ -74,11 +74,12 @@ def run(ctx) -> dict:
     kernels = _profile_one_pair()
     forward = {name: count for name, count in kernels.items() if "inkling2_message_gate_mix_fwd_kernel" in name}
     backward = {name: count for name, count in kernels.items() if "inkling2_message_gate_mix_bwd_kernel" in name}
-    record_check(
-        checks,
-        "one_fused_forward_and_backward_launch",
-        lambda: bool(len(forward) == 1 and len(backward) == 1 and sum(kernels.values()) == 2),
-    )
+
+    def check_launch_counts():
+        assert sum(forward.values()) == 1 and sum(backward.values()) == 1, kernels
+        assert sum(kernels.values()) == 2, kernels
+
+    record_check(checks, "one_fused_forward_and_backward_launch", check_launch_counts)
     return {"checks": checks, "metrics": {"profiled_cuda_kernels": dict(kernels)}}
 
 
