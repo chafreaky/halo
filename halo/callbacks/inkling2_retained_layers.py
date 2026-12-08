@@ -305,13 +305,13 @@ class InklingRetainedLayersCallback(TrainerCallback):
             torch.cuda.empty_cache()
             self.release_cache = False
         free, total = torch.cuda.mem_get_info()
-        self.limit = int(total * DENSE_BUDGET_FRACTION) - max(0, total - free - torch.cuda.memory_reserved())
+        self.limit = int(total * 0.92) - max(0, total - free - torch.cuda.memory_reserved())
         if self.baseline is not None:
             peak, reserved = self.baseline
-            available = max(0, self.limit - reserved) * peak // max(1, reserved, peak)
+            available = max(0, self.limit - peak)
             if self.budget_cap is not None:
                 available = min(available, self.budget_cap)
-            for index, (_, cost) in enumerate(self.measured):
+            for index, (_, cost) in sorted(enumerate(self.measured), key=lambda item: item[1][1]):
                 if cost <= 0 or cost > available or (self.phase == "retain" and index not in self.verified):
                     continue
                 self.admitted.add(index)
