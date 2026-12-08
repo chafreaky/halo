@@ -209,10 +209,12 @@ def _inkling2_message_gate_mix_bwd_kernel(
 
 
 def _message_gate_layout(value: torch.Tensor) -> tuple[int, int, int] | None:
-    """Return row stride, batch stride and rows per batch for a 2D or 3D unit-inner-stride view."""
-    if value.ndim not in (2, 3) or value.stride(-1) != 1:
+    """Return row stride, batch stride and rows per batch for a unit-inner-stride 1D to 3D view."""
+    if value.ndim not in (1, 2, 3) or value.stride(-1) != 1:
         return None
     hidden = value.shape[-1]
+    if value.ndim == 1:
+        return 0, 0, 1
     row_stride = value.stride(-2)
     if row_stride < hidden:
         return None
@@ -233,8 +235,8 @@ class _Inkling2MessageGateMix(torch.autograd.Function):
         values = (hidden, message, forget_logits, gain_logits)
         layouts = tuple(_message_gate_layout(value) for value in values)
         if any(layout is None for layout in layouts):
-            raise ValueError("message-gate Triton inputs must be 2D or 3D with unit inner stride")
-        rows_per_batch = hidden.shape[-2] if hidden.ndim == 3 else hidden.shape[0]
+            raise ValueError("message-gate Triton inputs must be 1D to 3D with unit inner stride")
+        rows_per_batch = hidden.shape[-2] if hidden.ndim == 3 else hidden.shape[0] if hidden.ndim == 2 else 1
         out = torch.empty(hidden.shape, device=hidden.device, dtype=hidden.dtype)
         _inkling2_message_gate_mix_fwd_kernel[(triton.cdiv(hidden.numel(), 512),)](
             hidden,
@@ -280,7 +282,7 @@ class _Inkling2MessageGateMix(torch.autograd.Function):
                 grad_out * message * (1.0 - gain.square()),
             )
 
-        rows_per_batch = hidden.shape[-2] if hidden.ndim == 3 else hidden.shape[0]
+        rows_per_batch = hidden.shape[-2] if hidden.ndim == 3 else hidden.shape[0] if hidden.ndim == 2 else 1
         gradients = tuple(torch.empty(value.shape, device=value.device, dtype=value.dtype) for value in values)
         _inkling2_message_gate_mix_bwd_kernel[(triton.cdiv(hidden.numel(), 512),)](
             hidden,
@@ -426,10 +428,20 @@ def inkling2_message_gate_mix(
 
 
 def warm_inkling2_message_gate_mix(device: torch.device) -> None:
-    """Compile forward and backward once for the fixed fp32 elementwise kernel used by Inkling-2-Mini."""
-    values = tuple(torch.zeros(513, device=device, dtype=torch.float32, requires_grad=True) for _ in range(4))
-    out = inkling2_message_gate_mix(*values)
-    torch.autograd.grad(out, values, torch.ones_like(out))
+    """Compile forward and backward on the decoder's unbound, row-strided fp32 layout before the run."""
+    sequence, hidden_size = 17, 2304
+    for batch in (1, 8):
+        hidden_source = torch.zeros(batch, sequence, 3, hidden_size, device=device, requires_grad=True)
+        message_source = torch.zeros(batch, sequence, 4, hidden_size, device=device, requires_grad=True)
+        hidden = hidden_source.unbind(-2)[0]
+        message = message_source.unbind(-2)[0]
+        forget = torch.zeros(batch, sequence, hidden_size, device=device, requires_grad=True)
+        gain = torch.zeros_like(forget, requires_grad=True)
+        values = (hidden, message, forget, gain)
+        out = inkling2_message_gate_mix(*values)
+        if out.grad_fn is None or "Inkling2MessageGateMixBackward" not in type(out.grad_fn).__name__:
+            raise RuntimeError("message-gate strided kernel warm-up fell back to eager arithmetic")
+        torch.autograd.grad(out, (hidden_source, message_source, forget, gain), torch.ones_like(out))
 
 
 def warm_gated_residual_kernels(
