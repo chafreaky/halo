@@ -352,7 +352,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     @staticmethod
     def _has_unsupported_model_hooks(base) -> bool:
         """The backbone still runs its hooks. The root output and bypassed head modules change."""
-        modules = [base, base.get_output_embeddings(), getattr(base, "logit_softcap", None)]
+        from halo.distributed.expert_parallel.deepep.capacity import _enter_hooked_forward, _leave_hooked_forward
+
+        if (base._backward_hooks or any(h is not _enter_hooked_forward for h in base._forward_pre_hooks.values())
+                or any(h is not _leave_hooked_forward for h in base._forward_hooks.values())):
+            return True
+        modules = [base.get_output_embeddings(), getattr(base, "logit_softcap", None)]
         return any(
             module is not None and (module._forward_pre_hooks or module._forward_hooks or module._backward_hooks)
             for module in modules
