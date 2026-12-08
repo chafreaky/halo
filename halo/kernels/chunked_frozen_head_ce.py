@@ -403,7 +403,7 @@ def chunked_frozen_head_cross_entropy(
     positive denominator yields zero. Metrics average only non-ignored targets.
     """
     if chunk_size is None:
-        chunk_size = int(os.environ.get("HALO_INKLING_HEAD_CHUNK_SIZE", "512"))
+        chunk_size = int(os.environ.get("HALO_INKLING_HEAD_CHUNK_SIZE", "256"))
     if metric_semantics not in ("true", "liger_mutated_input"):
         raise ValueError("metric_semantics must be 'true' or 'liger_mutated_input'")
     if reduction not in ("mean", "sum"):
