@@ -1,0 +1,88 @@
+{
+ "num_steps": 2,
+ "measured_from_step": 6,
+ "step_times_s": [
+  28.277451916999993,
+  8.072821094999995
+ ],
+ "losses": [
+  0.8595739006996155,
+  0.9288378357887268
+ ],
+ "grad_norms": [
+  0.22043994069099426,
+  0.2625662088394165
+ ],
+ "tokens_per_step_list": [
+  16384,
+  16384
+ ],
+ "samples_per_step_list": [
+  1,
+  1
+ ],
+ "steady_wall_s": 0,
+ "steady_tokens": 0,
+ "steady_samples": 0,
+ "cluster_tokens_per_second": null,
+ "tokens_per_second_per_gpu": null,
+ "cluster_samples_per_second": null,
+ "samples_per_second_per_gpu": null,
+ "peak_mem_allocated_gib": 91.04217720031738,
+ "peak_mem_reserved_gib": 91.4609375,
+ "time_to_first_step_s": 61.87208080291748,
+ "time_to_window_s": null,
+ "world_size": 1,
+ "data_parallel_size": 1,
+ "batch_digests": {
+  "0": [
+   "7ff5058a0ccd8021",
+   "94f6cee081d7a3d5"
+  ]
+ },
+ "layout_digests": {
+  "0": [
+   "71fa827f86e32081",
+   "71fa827f86e32081"
+  ]
+ },
+ "stepped_parameters": {
+  "0": [
+   240,
+   240
+  ]
+ },
+ "parameter_steps": {
+  "0": [
+   1,
+   1
+  ]
+ },
+ "signals": {},
+ "order_verification": {
+  "canonical_rows_by_rank": {
+   "0": [
+    0,
+    1
+   ]
+  },
+  "expected": "every micro-batch row is a canonical row (-1 marks a miss), in the base's order"
+ },
+ "data_verification": {
+  "rows_checked": 2,
+  "rows_missing": 0,
+  "label_mismatches": 0,
+  "first_label_mismatches": [],
+  "result": "exact match"
+ },
+ "halo_commit": "238a682b4c3b2ac7ba80b0f764d4acbae1a63507",
+ "versions": {
+  "torch": "2.11.0+cu130",
+  "cuda": "13.0",
+  "transformers": "5.24.1",
+  "ngc_pytorch": "26.03"
+ },
+ "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+ "script": "scripts/training/sft.py",
+ "config_sha256": "cafe79748e1e47940cb63c34862ffdb3ef0cede5d3bd60c1b77eb143e69c35b0"
+}

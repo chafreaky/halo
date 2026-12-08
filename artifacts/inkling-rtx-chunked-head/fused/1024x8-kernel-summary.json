@@ -1,0 +1,188 @@
+{
+  "steps": [
+    {
+      "wall_ms": 3356.0352421875,
+      "busy_ms": 3289.3839169921876,
+      "compute_ms": 3283.04268359375
+    },
+    {
+      "wall_ms": 3350.6823759765625,
+      "busy_ms": 3291.8776259765623,
+      "compute_ms": 3285.5324501953123
+    }
+  ],
+  "phase_kernel_ms": {
+    "outside backward ranges": 1889.354375,
+    "unmapped": 4.9271416015625,
+    "other backward": 269.0265224609375,
+    "checkpoint backward": 4412.184375
+  },
+  "family_kernel_ms": {
+    "other CUDA kernels": 2207.8355595703124,
+    "elementwise kernels": 2342.2437724609376,
+    "other GEMM": 1188.3067568359374,
+    "FlexAttention": 837.1063251953125
+  },
+  "top_kernels": [
+    {
+      "name": "_grouped_mm_kernel",
+      "kernel_ms": 1008.154798828125,
+      "calls_overlapping_steps": 576
+    },
+    {
+      "name": "triton_tem_fused_flex_attention_0",
+      "kernel_ms": 410.286123046875,
+      "calls_overlapping_steps": 1536
+    },
+    {
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::array<char*, 2ul>, 4, TrivialOffsetCalculator<1, unsigned int>, TrivialOffsetCalculator<1, unsigned int>, at::native::memory::LoadWithCast<1>, at::native::memory::StoreWithCast<1> >(int, at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::array<char*, 2ul>, TrivialOffsetCalculator<1, unsigned int>, TrivialOffsetCalculator<1, unsigned int>, at::native::memory::LoadWithCast<1>, at::native::memory::StoreWithCast<1>)",
+      "kernel_ms": 359.20683984375,
+      "calls_overlapping_steps": 7986
+    },
+    {
+      "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > const&)::{lambda(int)#1}>(int, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > const&)::{lambda(int)#1})",
+      "kernel_ms": 333.6428798828125,
+      "calls_overlapping_steps": 3272
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)",
+      "kernel_ms": 315.4071025390625,
+      "calls_overlapping_steps": 2766
+    },
+    {
+      "name": "triton_tem_fused_flex_attention_backward_mul_2",
+      "kernel_ms": 313.980427734375,
+      "calls_overlapping_steps": 768
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul> >(int, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>)",
+      "kernel_ms": 242.8695947265625,
+      "calls_overlapping_steps": 6702
+    },
+    {
+      "name": "void at::native::(anonymous namespace)::layer_norm_grad_input_kernel_vectorized<float, float, true>(float const*, float const*, float const*, float const*, float const*, float*, int)",
+      "kernel_ms": 234.7257783203125,
+      "calls_overlapping_steps": 928
+    },
+    {
+      "name": "void at::native::(anonymous namespace)::vectorized_layer_norm_kernel<float, float, true>(int, float, float const*, float const*, float const*, float*, float*, float*)",
+      "kernel_ms": 226.609052734375,
+      "calls_overlapping_steps": 1804
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul> >(int, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>)",
+      "kernel_ms": 199.3144326171875,
+      "calls_overlapping_steps": 2216
+    },
+    {
+      "name": "void magma_sgemmEx_kernel<float, float, float, false, true, 6, 4, 6, 3, 4>(int, int, int, BatchedTensor, int, BatchedTensor, int, BatchedTensor, int, BatchedTensor, int, int, int, float const*, float const*, float, float, int, cublasLtEpilogue_t, int, void const*, long)",
+      "kernel_ms": 173.53935546875,
+      "calls_overlapping_steps": 256
+    },
+    {
+      "name": "nvjet_sm120_tst_mma_128x176x64_2_32x88x64_tmaAB_alignCD4_bz_TNNN",
+      "kernel_ms": 156.86890625,
+      "calls_overlapping_steps": 768
+    },
+    {
+      "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}>(at::TensorIteratorBase&, at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1} const&)::{lambda(int)#1}>(int, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}>(at::TensorIteratorBase&, at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1} const&)::{lambda(int)#1})",
+      "kernel_ms": 131.2682509765625,
+      "calls_overlapping_steps": 1456
+    },
+    {
+      "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#12}::operator()() const::{lambda(c10::BFloat16)#1}>(at::TensorIteratorBase&, at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#12}::operator()() const::{lambda(c10::BFloat16)#1} const&)::{lambda(int)#1}>(int, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#12}::operator()() const::{lambda(c10::BFloat16)#1}>(at::TensorIteratorBase&, at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#12}::operator()() const::{lambda(c10::BFloat16)#1} const&)::{lambda(int)#1})",
+      "kernel_ms": 112.130216796875,
+      "calls_overlapping_steps": 2026
+    },
+    {
+      "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 3, 128, 1, 16, 4>(char*, at::native::(anonymous namespace)::CatArrInputTensorMetadata<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 128, 1>, at::native::(anonymous namespace)::TensorSizeStride<unsigned int, 4u>, int, unsigned int)",
+      "kernel_ms": 105.6811376953125,
+      "calls_overlapping_steps": 448
+    },
+    {
+      "name": "_softcapped_swiglu_kernel",
+      "kernel_ms": 101.25797265625,
+      "calls_overlapping_steps": 288
+    },
+    {
+      "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_bf16_128x256_32x3_tn_align2>(cutlass_80_tensorop_bf16_s16816gemm_bf16_128x256_32x3_tn_align2::Params)",
+      "kernel_ms": 98.2742861328125,
+      "calls_overlapping_steps": 64
+    },
+    {
+      "name": "void gemv2N_kernel<int, int, float, float, float, float, 128, 1, 4, 4, 1, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float> >(cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float>)",
+      "kernel_ms": 93.891232421875,
+      "calls_overlapping_steps": 350
+    },
+    {
+      "name": "nvjet_sm120_tst_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_bz_TNNN",
+      "kernel_ms": 88.4735302734375,
+      "calls_overlapping_steps": 288
+    },
+    {
+      "name": "nvjet_sm120_tst_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_bz_NNNN",
+      "kernel_ms": 79.356427734375,
+      "calls_overlapping_steps": 384
+    }
+  ],
+  "top_operator_ms": {
+    "aten::copy_": 845.666697265625,
+    "aten::mm": 829.4081875,
+    "_FrozenWeightGroupedMM": 672.04320703125,
+    "aten::mul": 533.813072265625,
+    "triton_tem_fused_flex_attention_0": 410.286123046875,
+    "aten::bmm": 358.8985693359375,
+    "_FrozenWeightGroupedMMBackward": 336.111591796875,
+    "aten::cat": 317.4053876953125,
+    "triton_tem_fused_flex_attention_backward_mul_2": 313.980427734375,
+    "aten::add": 298.2968642578125,
+    "aten::_fused_rms_norm_backward": 238.5873974609375,
+    "aten::_fused_rms_norm": 233.84758203125,
+    "aten::add_": 193.6008671875,
+    "triton_poi_fused_flex_attention_backward_mul_3": 78.90833203125,
+    "aten::div": 57.7462216796875,
+    "aten::tanh_backward": 55.8934306640625,
+    "SoftcappedSwiGLU": 55.3200078125,
+    "aten::gather": 50.1074091796875,
+    "aten::masked_fill_": 47.4366533203125,
+    "MoEWeightedUnpermuteBackward": 47.0981240234375
+  },
+  "innermost_tagged_gpu_ms": {
+    "outside tagged ranges": 3056.6062519532047,
+    "InklingModule/Inkling2LoopSlidingAttention": 831.9228710937504,
+    "ep.expert_compute": 828.0218310546845,
+    "InklingModule/Inkling2LoopMessageGate": 422.98553710937404,
+    "InklingModule/Inkling2LoopBlockAttentionResidual": 325.6043398437506,
+    "InklingModule/Inkling2LoopUnweightedRMSNorm": 242.13926660156235,
+    "_LigerChunkedFrozenHeadCE": 183.5483457031254,
+    "_LigerChunkedFrozenHeadCEBackward": 179.79421289062492,
+    "InklingModule/Inkling2LoopFullAttention": 176.5134462890633,
+    "InklingModule/Inkling2LoopShortConvolution": 136.80065820312475,
+    "InklingModule/Inkling2LoopRelativePositionBias": 73.74346386718736,
+    "InklingModule/Inkling2LoopDynamicShortConvolution": 59.69357812500003,
+    "InklingModule/Inkling2LoopMessageAttentionResidual": 58.10517089843748,
+    "InklingModule/ChunkedFrozenHeadCE": 0.013440429687500002
+  },
+  "copy_kernel_ms_by_module": {
+    "outside tagged ranges": 423.57631835937326,
+    "InklingModule/Inkling2LoopSlidingAttention": 123.70992578125008,
+    "InklingModule/Inkling2LoopMessageGate": 78.79951953125001,
+    "InklingModule/Inkling2LoopBlockAttentionResidual": 53.207286132812484,
+    "InklingModule/Inkling2LoopUnweightedRMSNorm": 43.49608398437499,
+    "InklingModule/Inkling2LoopShortConvolution": 34.35389355468756,
+    "InklingModule/Inkling2LoopFullAttention": 29.75510742187499,
+    "_LigerChunkedFrozenHeadCEBackward": 26.571613281250006,
+    "_LigerChunkedFrozenHeadCE": 13.421649414062502,
+    "InklingModule/Inkling2LoopDynamicShortConvolution": 8.274821289062498,
+    "InklingModule/Inkling2LoopMessageAttentionResidual": 7.4502304687500045,
+    "InklingModule/Inkling2LoopRelativePositionBias": 2.7126308593750004,
+    "ep.expert_compute": 0.33761718750000036
+  },
+  "selected_kernel_symbols_ms": {
+    "_grouped_mm_kernel": 1008.1547988281254,
+    "flex_attention": 837.1063251953117,
+    "softcapped_swiglu": 101.25797265625,
+    "liger_cross_entropy_kernel": 45.298104492187505,
+    "mutated_gradient_metrics_kernel": 9.702126953125
+  }
+}
