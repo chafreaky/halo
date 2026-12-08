@@ -1,0 +1,23 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "probe",
+  "gate_staging": true,
+  "block_residual": "1",
+  "fused_output_gate": true,
+  "fused_head_epilogue": true,
+  "gate_norm_pair": "0",
+  "l2_clip": "0",
+  "retained_layers": "1",
+  "base_commit": "824600b75f2b7641a57d6a96b20a3eda8d16ebcb",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "28fb329ba571c49166eebc20e8d5558b24f36a23",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "4d796af184d263f2ca5eca2359c833d4c7efde2d16bb4ee1c23fecff8a4f645e",
+  "candidate_bundle_bytes": 7751656,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "preview_result": "/mnt/halo/runs/rtx-output-gate-1k8-01/preview/result.json",
+  "classification": "preview_not_official",
+  "preview_compare_exit_code": 1
+}
