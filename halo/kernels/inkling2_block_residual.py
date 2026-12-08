@@ -189,6 +189,39 @@ def _message_residual_bwd(
     tl.store(grad_stacked_ptr + (row * n_blocks + state) * hidden + cols, grad_normalized, mask=mask)
 
 
+@triton.jit
+def _fused_row_dot_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    n_rows,
+    hidden,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < hidden
+    a = tl.load(a_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row, tl.sum(a * b, axis=0))
+
+
+def _fused_row_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    rows = a.shape[:-1]
+    hidden = a.shape[-1]
+    n_rows = a.numel() // hidden
+    a_c = a.contiguous()
+    b_c = b.contiguous()
+    out = torch.empty(rows, device=a.device, dtype=torch.float32)
+    if n_rows > 0:
+        _fused_row_dot_kernel[(n_rows,)](
+            a_c, b_c, out, n_rows, hidden, BLOCK_H=triton.next_power_of_2(hidden), num_warps=4
+        )
+    return out
+
+
 class _BlockResidual(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block_states, partial_block_states, query, eps: float):
@@ -197,7 +230,8 @@ class _BlockResidual(torch.autograd.Function):
         n_blocks = block_states.shape[-2]
         q_flat = query.reshape(-1, hidden).contiguous()
         num_q = q_flat.shape[0]
-        out = torch.empty((rows, num_q, hidden), device=partial_block_states.device, dtype=partial_block_states.dtype)
+        out_dtype = torch.bfloat16 if partial_block_states.is_cuda and partial_block_states.dtype == torch.float32 else partial_block_states.dtype
+        out = torch.empty((rows, num_q, hidden), device=partial_block_states.device, dtype=out_dtype)
         lse = torch.empty((rows, num_q), device=partial_block_states.device, dtype=torch.float32)
         block_h = triton.next_power_of_2(hidden)
         _block_residual_mq_fwd[(rows, num_q)](
@@ -216,6 +250,8 @@ class _BlockResidual(torch.autograd.Function):
             num_warps=8,
         )
         ctx.save_for_backward(block_states, partial_block_states, q_flat, out, lse)
+        ctx.block_dtype = block_states.dtype
+        ctx.partial_dtype = partial_block_states.dtype
         ctx.eps = eps
         ctx.hidden = hidden
         ctx.num_q = num_q
@@ -253,9 +289,9 @@ class _BlockResidual(torch.autograd.Function):
         rows = partial_block_states.numel() // ctx.hidden
         n_blocks = block_states.shape[-2]
         grad_output = grad_output.contiguous().view(rows, ctx.num_q, ctx.hidden)
-        grad_dot_out = (grad_output.float() * out.float()).sum(dim=-1).contiguous()
-        grad_blocks = torch.empty_like(block_states) if ctx.needs_block else block_states
-        grad_partial = torch.empty_like(partial_block_states) if ctx.needs_partial else partial_block_states
+        grad_dot_out = _fused_row_dot(grad_output, out)
+        grad_blocks = torch.empty_like(block_states, dtype=ctx.block_dtype) if ctx.needs_block else block_states
+        grad_partial = torch.empty_like(partial_block_states, dtype=ctx.partial_dtype) if ctx.needs_partial else partial_block_states
         if ctx.needs_block or ctx.needs_partial:
             _block_residual_mq_bwd[(rows, n_blocks + 1)](
                 block_states,
@@ -293,7 +329,8 @@ class _MessageResidual(torch.autograd.Function):
         rows = stacked_states.numel() // (n_blocks * hidden)
         q_flat = queries.reshape(-1, hidden).contiguous()
         num_q = q_flat.shape[0]
-        out = torch.empty((rows, num_q, hidden), device=stacked_states.device, dtype=stacked_states.dtype)
+        out_dtype = torch.bfloat16 if stacked_states.is_cuda and stacked_states.dtype == torch.float32 else stacked_states.dtype
+        out = torch.empty((rows, num_q, hidden), device=stacked_states.device, dtype=out_dtype)
         lse = torch.empty((rows, num_q), device=stacked_states.device, dtype=torch.float32)
         block_h = triton.next_power_of_2(hidden)
         _message_residual_fwd[(rows, num_q)](
@@ -310,6 +347,7 @@ class _MessageResidual(torch.autograd.Function):
             num_warps=8,
         )
         ctx.save_for_backward(stacked_states, q_flat, out, lse)
+        ctx.stacked_dtype = stacked_states.dtype
         ctx.hidden = hidden
         ctx.num_q = num_q
         return out.view(*stacked_states.shape[:-2], num_q, hidden)
@@ -323,8 +361,8 @@ class _MessageResidual(torch.autograd.Function):
         n_blocks = stacked_states.shape[-2]
         rows = stacked_states.numel() // (n_blocks * hidden)
         grad_output = grad_output.contiguous().view(rows, ctx.num_q, hidden)
-        grad_dot_out = (grad_output.float() * out.float()).sum(dim=-1).contiguous()
-        grad_stacked = torch.empty_like(stacked_states)
+        grad_dot_out = _fused_row_dot(grad_output, out)
+        grad_stacked = torch.empty_like(stacked_states, dtype=ctx.stacked_dtype)
         _message_residual_bwd[(rows, n_blocks)](
             stacked_states,
             q_flat,

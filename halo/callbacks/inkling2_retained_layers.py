@@ -307,7 +307,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
             torch.cuda.empty_cache()
             self.release_cache = False
         free, total = torch.cuda.mem_get_info()
-        self.limit = int(total * 0.945) - max(0, total - free - torch.cuda.memory_reserved())
+        self.limit = int(total * 0.97) - max(0, total - free - torch.cuda.memory_reserved())
         if self.baseline is not None:
             peak, reserved = self.baseline
             available = max(0, self.limit - peak)

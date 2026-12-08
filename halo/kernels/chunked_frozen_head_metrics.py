@@ -66,7 +66,7 @@ def mutated_gradient_metrics_kernel(
         )
         running_max = next_max
         if FUSE_EPILOGUE:
-            tanh_value = tl.load(tanh_values + row * vocab + offsets, mask=valid, other=0.0)
+            tanh_value = tl.load(tanh_values + row * vocab + offsets, mask=valid, other=0.0).to(tl.float32)
             derivative = 1.0 - libdevice.mul_rn(tanh_value, tanh_value)
             transformed = ce_gradient * derivative
             transformed = transformed * row_normalization_scale
@@ -75,3 +75,54 @@ def mutated_gradient_metrics_kernel(
     row_entropy = running_max + tl.log(running_exp_sum) - running_weighted_sum / running_exp_sum
     tl.store(entropy + row, row_entropy)
     tl.store(prediction + row, running_argmax)
+
+
+@triton.jit
+def softcap_bf16_to_fp32_kernel(
+    in_ptr,
+    out_logits_ptr,
+    out_tanh_ptr,
+    in_stride,
+    vocab: tl.constexpr,
+    softcap,
+    inv_softcap,
+    BLOCK_V: tl.constexpr,
+):
+    """Single-pass softcap: reads BF16 logits [M, vocab_pad], writes FP32 softcapped logits and BF16 tanh."""
+    row = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    offs = col_block * BLOCK_V + tl.arange(0, BLOCK_V)
+    mask = offs < vocab
+    x = tl.load(in_ptr + row * in_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    t = libdevice.tanh(x * inv_softcap)
+    tl.store(out_tanh_ptr + row * vocab + offs, t.to(out_tanh_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_logits_ptr + row * vocab + offs, t * softcap, mask=mask)
+
+
+@triton.jit
+def quant_row_fp8_pad_kernel(
+    in_ptr,
+    out_ptr,
+    scale_ptr,
+    vocab: tl.constexpr,
+    vocab_pad: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Rowwise FP8 quantization of [M, vocab] FP32 into [M, vocab_pad] E4M3FN (zero-padding tail columns)."""
+    row = tl.program_id(0).to(tl.int64)
+    amax = 0.0
+    for start in range(0, vocab, BLOCK_V):
+        offs = start + tl.arange(0, BLOCK_V)
+        mask = offs < vocab
+        x = tl.load(in_ptr + row * vocab + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(x), axis=0))
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    inv_scale = 1.0 / scale
+    tl.store(scale_ptr + row, scale)
+    for start in range(0, vocab_pad, BLOCK_V):
+        offs = start + tl.arange(0, BLOCK_V)
+        in_mask = offs < vocab
+        out_mask = offs < vocab_pad
+        x = tl.load(in_ptr + row * vocab + offs, mask=in_mask, other=0.0).to(tl.float32)
+        q = tl.clamp(x * inv_scale, -448.0, 448.0).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * vocab_pad + offs, q, mask=out_mask)

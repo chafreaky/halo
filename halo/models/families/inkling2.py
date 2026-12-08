@@ -37,7 +37,7 @@ from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
-_STAGE_GATE_LOGITS = env_flag("HALO_INKLING_GATE_LOGITS")
+_STAGE_GATE_LOGITS = env_flag("HALO_INKLING_GATE_LOGITS", True)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -237,7 +237,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls."""
-    if env_flag("HALO_INKLING2_BLOCK_RESIDUAL_TRITON", False):
+    if env_flag("HALO_INKLING2_BLOCK_RESIDUAL_TRITON", True):
         norm_classes = (
             inkling2_modeling.Inkling2UnweightedRMSNorm,
             inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,
@@ -422,7 +422,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
         stacked_states = _normalized_message_states(norm, block_states, partial_block_states)
     hidden_size = stacked_states.shape[-1]
     raw_queries = self.query[loop_layer_idx]
-    if env_flag("HALO_INKLING2_BLOCK_RESIDUAL_TRITON", False):
+    if env_flag("HALO_INKLING2_BLOCK_RESIDUAL_TRITON", True):
         fused = fused_message_attention_residual(stacked_states, raw_queries)
         if fused is not None:
             if (

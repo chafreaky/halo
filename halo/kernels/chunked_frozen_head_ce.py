@@ -95,13 +95,17 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
             raise ValueError("head weight must have shape [vocab, hidden]")
         if hidden.device != weight.device or hidden.device != labels.device:
             raise ValueError("hidden, weight and labels must be on the same device")
-        if hidden.dtype != weight.dtype:
+        from halo.kernels.frozen_fp8_linear import get_fp8_weight_meta  # noqa: PLC0415
+
+        fp8_meta = get_fp8_weight_meta(weight)
+        is_fp8_weight = fp8_meta is not None
+        if hidden.dtype != weight.dtype and not (is_fp8_weight and hidden.dtype == torch.bfloat16):
             raise ValueError("hidden and frozen head must have the same projection dtype")
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
         if softcap is None or softcap <= 0:
             raise ValueError("softcap must be positive")
-        fuse_epilogue = env_flag("HALO_INKLING_FROZEN_HEAD_FUSED_EPILOGUE")
+        fuse_epilogue = env_flag("HALO_INKLING_FROZEN_HEAD_FUSED_EPILOGUE", True)
         if fuse_epilogue:
             _log_fused_epilogue()
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
@@ -120,41 +124,66 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
         correct_sum = loss_sum.clone()
         count = loss_sum.clone()
         grad_hidden = torch.empty_like(hidden).reshape(-1, hidden.shape[-1])
+        import triton  # noqa: PLC0415
         from halo.kernels.chunked_frozen_head_metrics import (  # noqa: PLC0415
             METRIC_BLOCK_V,
             mutated_gradient_metrics_kernel,
+            quant_row_fp8_pad_kernel,
+            softcap_bf16_to_fp32_kernel,
         )
 
-        is_fp8_weight = weight.dtype == torch.float8_e4m3fn and hasattr(weight, "_halo_fp8_w_t")
+        vocab = weight.shape[0]
         if is_fp8_weight:
             from halo.kernels.grouped_mm_fp8_sm120 import quant_row_fp8  # noqa: PLC0415
 
-            w_fp8_t = weight._halo_fp8_w_t
-            w_scale_out = weight._halo_fp8_scale_out
-            w_scale_in = weight._halo_fp8_scale_in
+            w_fp8_pad, w_fp8_t, w_scale_out, w_scale_in = fp8_meta
+            vocab_pad = w_fp8_pad.shape[0]
+            dl_fp8_buf = torch.empty((chunk_size, vocab_pad), device=hidden.device, dtype=torch.float8_e4m3fn)
+            dl_s_buf = torch.empty((chunk_size,), device=hidden.device, dtype=torch.float32)
+
+        logits_buf = torch.empty((chunk_size, vocab), device=hidden.device, dtype=torch.float32)
+        tanh_buf = torch.empty((chunk_size, vocab), device=hidden.device, dtype=torch.bfloat16)
+        inv_softcap = 1.0 / float(softcap)
+        softcap_f = float(softcap)
+        sc_block_v = 2048
+        sc_grid_v = triton.cdiv(vocab, sc_block_v)
 
         for start in range(0, flat_hidden.shape[0], chunk_size):
             end = min(start + chunk_size, flat_hidden.shape[0])
+            m_chunk = end - start
             y = flat_labels[start:end].contiguous()
             mask = y != -100
             # Preserve Inkling's low-precision linear output followed by its fp32 final-logit softcap.
-            if is_fp8_weight and (end - start) % 16 == 0:
+            if is_fp8_weight and m_chunk % 16 == 0:
                 h_fp8, h_s = quant_row_fp8(flat_hidden[start:end])
-                logits = torch._scaled_mm(
-                    h_fp8, weight.t(), scale_a=h_s.unsqueeze(1), scale_b=w_scale_out, out_dtype=torch.bfloat16
-                ).float()
+                logits_bf16 = torch._scaled_mm(
+                    h_fp8, w_fp8_pad.t(), scale_a=h_s.unsqueeze(1), scale_b=w_scale_out, out_dtype=torch.bfloat16
+                )
+            elif is_fp8_weight:
+                w_bf16 = w_fp8_pad[:vocab].to(torch.bfloat16) * w_scale_out[:, :vocab].t().to(torch.bfloat16)
+                logits_bf16 = F.linear(flat_hidden[start:end], w_bf16)
             else:
-                logits = F.linear(flat_hidden[start:end], weight).float()
-            logits.div_(softcap).tanh_()
-            tanh_values = logits.clone()
-            logits.mul_(softcap)
+                logits_bf16 = F.linear(flat_hidden[start:end], weight)
+            logits = logits_buf[:m_chunk]
+            tanh_values = tanh_buf[:m_chunk]
+            softcap_bf16_to_fp32_kernel[(m_chunk, sc_grid_v)](
+                logits_bf16,
+                logits,
+                tanh_values,
+                logits_bf16.stride(0),
+                vocab=vocab,
+                softcap=softcap_f,
+                inv_softcap=inv_softcap,
+                BLOCK_V=sc_block_v,
+                num_warps=4,
+            )
 
             row_loss = _liger_cross_entropy_sum_inplace(logits, y)
             loss_sum.add_(row_loss.sum())
 
-            row_entropy = torch.empty((end - start,), device=hidden.device, dtype=torch.float32)
-            row_prediction = torch.empty((end - start,), device=hidden.device, dtype=torch.int32)
-            mutated_gradient_metrics_kernel[(end - start,)](
+            row_entropy = torch.empty((m_chunk,), device=hidden.device, dtype=torch.float32)
+            row_prediction = torch.empty((m_chunk,), device=hidden.device, dtype=torch.int32)
+            mutated_gradient_metrics_kernel[(m_chunk,)](
                 logits,
                 y,
                 row_entropy,
@@ -162,7 +191,7 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
                 metric_divisor,
                 tanh_values,
                 normalization_scale,
-                logits.shape[-1],
+                vocab,
                 BLOCK_V=METRIC_BLOCK_V,
                 FUSE_EPILOGUE=fuse_epilogue,
                 num_warps=4,
@@ -174,15 +203,23 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
             # The CE kernel left sum-reduction dCE/dsoftcapped-logit in logits. Use that same buffer for dX before
             # any metric-only normalization; tanh_values retains the softcap derivative from this first projection.
             if not fuse_epilogue:
-                tanh_values.square_().neg_().add_(1.0)
-                logits.mul_(tanh_values)
+                tanh_f = tanh_values.float()
+                tanh_f.square_().neg_().add_(1.0)
+                logits.mul_(tanh_f)
                 logits.masked_fill_(~mask[:, None], 0.0)
                 logits.mul_(normalization_scale)
-            if is_fp8_weight and (end - start) % 16 == 0:
-                dl_fp8, dl_s = quant_row_fp8(logits)
+            if is_fp8_weight and m_chunk % 16 == 0:
+                dl_fp8 = dl_fp8_buf[:m_chunk]
+                dl_s = dl_s_buf[:m_chunk]
+                quant_row_fp8_pad_kernel[(m_chunk,)](
+                    logits, dl_fp8, dl_s, vocab=vocab, vocab_pad=vocab_pad, BLOCK_V=4096, num_warps=8
+                )
                 grad_hidden[start:end] = torch._scaled_mm(
                     dl_fp8, w_fp8_t.t(), scale_a=dl_s.unsqueeze(1), scale_b=w_scale_in, out_dtype=torch.bfloat16
                 ).to(hidden.dtype)
+            elif is_fp8_weight:
+                w_bf16 = w_fp8_pad[:vocab].to(torch.bfloat16) * w_scale_out[:, :vocab].t().to(torch.bfloat16)
+                grad_hidden[start:end] = F.linear(logits.to(torch.bfloat16), w_bf16.t()).to(hidden.dtype)
             else:
                 grad_hidden[start:end] = F.linear(logits.to(weight.dtype), weight.t()).to(hidden.dtype)
 
@@ -353,17 +390,19 @@ def chunked_frozen_head_cross_entropy(
     positive denominator yields zero. Metrics average only non-ignored targets.
     """
     if chunk_size is None:
-        chunk_size = int(os.environ.get("HALO_INKLING_HEAD_CHUNK_SIZE", "1024"))
+        chunk_size = int(os.environ.get("HALO_INKLING_HEAD_CHUNK_SIZE", "512"))
     if metric_semantics not in ("true", "liger_mutated_input"):
         raise ValueError("metric_semantics must be 'true' or 'liger_mutated_input'")
     if reduction not in ("mean", "sum"):
         raise ValueError("reduction must be 'mean' or 'sum'")
     if shift_labels:
         hidden, labels = hidden[:, :-1], labels[:, 1:]
+    from halo.kernels.frozen_fp8_linear import get_fp8_weight_meta  # noqa: PLC0415
+
     use_liger = (
         hidden.device.type == "cuda"
         and hidden.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
+        and (weight.dtype == torch.bfloat16 or get_fp8_weight_meta(weight) is not None)
         and softcap is not None
         and metric_semantics == "liger_mutated_input"
     )

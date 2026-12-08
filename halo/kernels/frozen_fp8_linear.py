@@ -91,19 +91,33 @@ class _FrozenFP8Linear(torch.autograd.Function):
 
 _ORIG_LINEAR_FORWARD = nn.Linear.forward
 _LINEAR_PATCHED = False
+# Map data_ptr -> (w_fp8_pad, w_fp8_t, scale_out, scale_in) so .detach() preserves FP8 metadata.
+_FP8_WEIGHT_META: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def get_fp8_weight_meta(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if w is None or w.dtype != _FP8_DTYPE:
+        return None
+    return _FP8_WEIGHT_META.get(w.data_ptr())
 
 
 def _patched_linear_forward(self: nn.Linear, input: torch.Tensor) -> torch.Tensor:
     w = self.weight
     if w is not None and w.dtype == _FP8_DTYPE and hasattr(w, "_halo_fp8_w_t"):
-        return _FrozenFP8Linear.apply(
+        w_eff = getattr(w, "_halo_fp8_w_pad", w)
+        out = _FrozenFP8Linear.apply(
             input,
-            w,
+            w_eff,
             w._halo_fp8_w_t,
             w._halo_fp8_scale_out,
             w._halo_fp8_scale_in,
-            self.bias,
+            self.bias if w_eff is w else None,
         )
+        if w_eff is not w:
+            out = out[..., : w.shape[0]]
+            if self.bias is not None:
+                out = out + self.bias
+        return out
     return _ORIG_LINEAR_FORWARD(self, input)
 
 
@@ -141,7 +155,22 @@ def quantize_frozen_inkling_linears_fp8(model: nn.Module) -> int:
         if module.bias is not None and module.bias.requires_grad:
             continue
         out_f, in_f = w.shape
-        if out_f < 1024 or in_f < 1024 or out_f % 16 != 0 or in_f % 16 != 0:
+        if out_f < 1024 or in_f < 1024 or in_f % 16 != 0:
+            continue
+        if out_f % 16 != 0:
+            if out_f < 16384:
+                continue
+            pad_n = (16 - (out_f % 16)) % 16
+            with torch.no_grad():
+                w_padded = F.pad(w.data, (0, 0, 0, pad_n))
+                w_fp8_pad, w_fp8_t_pad, scale_out_pad, scale_in = quantize_frozen_weight_dual_fp8(w_padded)
+                w.data = w_fp8_pad[:out_f]
+                w._halo_fp8_w_pad = w_fp8_pad
+                w._halo_fp8_w_t = w_fp8_t_pad
+                w._halo_fp8_scale_out = scale_out_pad
+                w._halo_fp8_scale_in = scale_in
+                _FP8_WEIGHT_META[w.data_ptr()] = (w_fp8_pad, w_fp8_t_pad, scale_out_pad, scale_in)
+                quantized += 1
             continue
         with torch.no_grad():
             w_fp8, w_fp8_t, scale_out, scale_in = quantize_frozen_weight_dual_fp8(w.data)
@@ -149,6 +178,7 @@ def quantize_frozen_inkling_linears_fp8(model: nn.Module) -> int:
             w._halo_fp8_w_t = w_fp8_t
             w._halo_fp8_scale_out = scale_out
             w._halo_fp8_scale_in = scale_in
+            _FP8_WEIGHT_META[w.data_ptr()] = (w_fp8, w_fp8_t, scale_out, scale_in)
             quantized += 1
     if quantized:
         if not _LINEAR_PATCHED:
