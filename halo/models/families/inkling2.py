@@ -15,7 +15,9 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
 from halo.kernels.gated_residual import inkling2_message_gate_mix, warm_inkling2_message_gate_mix
+from halo.kernels.inkling_gate_pair import STAGE_GATE_PAIR, pack_gate_pair
 from halo.kernels.softcapped_swiglu import SUPPORTED_DTYPES as SWIGLU_DTYPES
 from halo.kernels.softcapped_swiglu import SoftcappedSwiGLU, warm_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -25,6 +27,8 @@ from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+
+_STAGE_GATE_LOGITS = env_flag("HALO_INKLING_GATE_LOGITS")
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -108,6 +112,7 @@ def _warm_expert_activation(model: nn.Module) -> None:
                 warm_softcapped_swiglu(device, caps)
             return
 
+
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
@@ -166,7 +171,12 @@ def _warm_inkling2_message_gate(model: nn.Module) -> None:
         if parameter.is_cuda
     }
     for device in devices:
+        if STAGE_GATE_PAIR:
+            left = torch.zeros((1, 17, 2304), device=device)
+            pack_gate_pair(left, left, torch.bfloat16)
         warm_inkling2_message_gate_mix(device)
+        if _STAGE_GATE_LOGITS:
+            warm_inkling2_message_gate_mix(device, projection_outputs=True)
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -206,8 +216,33 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
-    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
+    if STAGE_GATE_PAIR:
+        gate_input = pack_gate_pair(self.norm(hidden_states), self.norm(message), self.down_proj.weight.dtype)
+    else:
+        gate_input = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1).to(self.down_proj.weight.dtype)
+    gate_hidden_states = self.down_proj(gate_input).float()
+    if (
+        _STAGE_GATE_LOGITS
+        and type(gate_hidden_states) is torch.Tensor
+        and gate_hidden_states.is_cuda
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch._C._are_functorch_transforms_active()
+        and not torch._C._len_torch_dispatch_stack()
+        and not torch._C._len_torch_function_stack()
+        and torch.autograd.forward_ad._current_level < 0
+        and torch._C._autograd._top_saved_tensors_default_hooks(False) is None
+        and all(
+            type(proj) is nn.Linear
+            and getattr(proj.forward, "__func__", None) is nn.Linear.forward
+            and proj.weight.dtype == torch.bfloat16
+            and not _has_module_hooks(proj)
+            for proj in (self.forget_gate_proj, self.message_gate_proj)
+        )
+    ):
+        forget_logits = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
+        gain_logits = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
+        return inkling2_message_gate_mix(hidden_states, message, forget_logits, gain_logits, projection_outputs=True)
     forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
     gain_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
     return inkling2_message_gate_mix(hidden_states, message, forget_logits, gain_logits)

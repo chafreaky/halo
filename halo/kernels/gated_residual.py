@@ -141,20 +141,14 @@ def _inkling2_message_gate_mix_fwd_kernel(
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n
-    hidden_offsets = _message_gate_offsets(
-        offsets, hidden, rows_per_batch, hidden_row_stride, hidden_batch_stride
-    )
-    message_offsets = _message_gate_offsets(
-        offsets, hidden, rows_per_batch, message_row_stride, message_batch_stride
-    )
-    forget_offsets = _message_gate_offsets(
-        offsets, hidden, rows_per_batch, forget_row_stride, forget_batch_stride
-    )
+    hidden_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, hidden_row_stride, hidden_batch_stride)
+    message_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, message_row_stride, message_batch_stride)
+    forget_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, forget_row_stride, forget_batch_stride)
     gain_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, gain_row_stride, gain_batch_stride)
     hidden_value = tl.load(hidden_ptr + hidden_offsets, mask, other=0.0)
     message_value = tl.load(message_ptr + message_offsets, mask, other=0.0)
-    forget = libdevice.tanh(tl.load(forget_ptr + forget_offsets, mask, other=0.0))
-    gain = libdevice.tanh(tl.load(gain_ptr + gain_offsets, mask, other=0.0))
+    forget = libdevice.tanh(tl.load(forget_ptr + forget_offsets, mask, other=0.0).to(tl.float32))
+    gain = libdevice.tanh(tl.load(gain_ptr + gain_offsets, mask, other=0.0).to(tl.float32))
     tl.store(out_ptr + offsets, (1.0 - forget) * hidden_value + gain * message_value, mask)
 
 
@@ -186,21 +180,15 @@ def _inkling2_message_gate_mix_bwd_kernel(
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n
-    hidden_offsets = _message_gate_offsets(
-        offsets, hidden, rows_per_batch, hidden_row_stride, hidden_batch_stride
-    )
-    message_offsets = _message_gate_offsets(
-        offsets, hidden, rows_per_batch, message_row_stride, message_batch_stride
-    )
-    forget_offsets = _message_gate_offsets(
-        offsets, hidden, rows_per_batch, forget_row_stride, forget_batch_stride
-    )
+    hidden_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, hidden_row_stride, hidden_batch_stride)
+    message_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, message_row_stride, message_batch_stride)
+    forget_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, forget_row_stride, forget_batch_stride)
     gain_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, gain_row_stride, gain_batch_stride)
     grad_offsets = _message_gate_offsets(offsets, hidden, rows_per_batch, grad_row_stride, grad_batch_stride)
     hidden_value = tl.load(hidden_ptr + hidden_offsets, mask, other=0.0)
     message_value = tl.load(message_ptr + message_offsets, mask, other=0.0)
-    forget = libdevice.tanh(tl.load(forget_ptr + forget_offsets, mask, other=0.0))
-    gain = libdevice.tanh(tl.load(gain_ptr + gain_offsets, mask, other=0.0))
+    forget = libdevice.tanh(tl.load(forget_ptr + forget_offsets, mask, other=0.0).to(tl.float32))
+    gain = libdevice.tanh(tl.load(gain_ptr + gain_offsets, mask, other=0.0).to(tl.float32))
     grad = tl.load(grad_ptr + grad_offsets, mask, other=0.0)
     tl.store(dhidden_ptr + offsets, grad * (1.0 - forget), mask)
     tl.store(dmessage_ptr + offsets, grad * gain, mask)
@@ -263,13 +251,13 @@ class _Inkling2MessageGateMix(torch.autograd.Function):
         layouts = tuple(_message_gate_layout(value) for value in values)
         grad_layout = _message_gate_layout(grad_out)
         if torch.is_grad_enabled() or grad_layout is None or any(layout is None for layout in layouts):
-            forget = torch.tanh(forget_logits)
-            gain = torch.tanh(gain_logits)
+            forget = torch.tanh(forget_logits.float())
+            gain = torch.tanh(gain_logits.float())
             return (
                 grad_out * (1.0 - forget),
                 grad_out * gain,
-                torch.ops.aten.tanh_backward(grad_out * (-hidden), forget),
-                torch.ops.aten.tanh_backward(grad_out * message, gain),
+                torch.ops.aten.tanh_backward(grad_out * (-hidden), forget).to(forget_logits.dtype),
+                torch.ops.aten.tanh_backward(grad_out * message, gain).to(gain_logits.dtype),
             )
 
         rows_per_batch = hidden.shape[-2] if hidden.ndim == 3 else hidden.shape[0] if hidden.ndim == 2 else 1
@@ -393,7 +381,12 @@ def _inkling2_message_gate_mix_eager(
 
 
 def inkling2_message_gate_mix(
-    hidden: torch.Tensor, message: torch.Tensor, forget_logits: torch.Tensor, gain_logits: torch.Tensor
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    gain_logits: torch.Tensor,
+    *,
+    projection_outputs: bool = False,
 ) -> torch.Tensor:
     """Fuse Inkling-2-Mini's final fp32 ``tanh`` gates and elementwise mix on CUDA row-strided inputs.
 
@@ -406,18 +399,26 @@ def inkling2_message_gate_mix(
         or torch.is_inference_mode_enabled()
         or torch._C._are_functorch_transforms_active()
         or any(type(value) is not torch.Tensor for value in values)
-        or any(value.device.type != "cuda" or value.dtype != torch.float32 for value in values)
+        or any(value.device.type != "cuda" for value in values)
+        or any(value.dtype != torch.float32 for value in values[:2])
+        or any(
+            value.dtype not in ((torch.bfloat16, torch.float32) if projection_outputs else (torch.float32,))
+            for value in values[2:]
+        )
         or any(_message_gate_layout(value) is None for value in values)
         or any(value.device != hidden.device for value in values[1:])
         or any(value.shape != hidden.shape for value in values[1:])
         or not hidden.numel()
         or any(torch.is_inference(value) for value in values)
     ):
+        if projection_outputs:
+            forget_logits, gain_logits = forget_logits.float(), gain_logits.float()
+            values = (hidden, message, forget_logits, gain_logits)
         return _inkling2_message_gate_mix_eager(*values)
     return _Inkling2MessageGateMix.apply(*values)
 
 
-def warm_inkling2_message_gate_mix(device: torch.device) -> None:
+def warm_inkling2_message_gate_mix(device: torch.device, *, projection_outputs: bool = False) -> None:
     """Compile forward and backward on the decoder's unbound, row-strided fp32 layout before the run."""
     sequence, hidden_size = 17, 2304
     for batch in (1, 8):
@@ -425,10 +426,11 @@ def warm_inkling2_message_gate_mix(device: torch.device) -> None:
         message_source = torch.zeros(batch, sequence, 4, hidden_size, device=device, requires_grad=True)
         hidden = hidden_source.unbind(-2)[0]
         message = message_source.unbind(-2)[0]
-        forget = torch.zeros(batch, sequence, hidden_size, device=device, requires_grad=True)
+        logit_dtype = torch.bfloat16 if projection_outputs else torch.float32
+        forget = torch.zeros(batch, sequence, hidden_size, device=device, dtype=logit_dtype, requires_grad=True)
         gain = torch.zeros_like(forget, requires_grad=True)
         values = (hidden, message, forget, gain)
-        out = inkling2_message_gate_mix(*values)
+        out = inkling2_message_gate_mix(*values, projection_outputs=projection_outputs)
         if out.grad_fn is None or "Inkling2MessageGateMixBackward" not in type(out.grad_fn).__name__:
             raise RuntimeError("message-gate strided kernel warm-up fell back to eager arithmetic")
         torch.autograd.grad(out, (hidden_source, message_source, forget, gain), torch.ones_like(out))
