@@ -469,18 +469,20 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     if not FUSE_FP8_EXPERTS or not torch.cuda.is_available():
         return 0
     use_mxfp4_bwd = env_flag("HALO_INKLING_MXFP4_BWD", True)
-    use_mxfp4_gu_fwd = env_flag("HALO_INKLING_MXFP4_GU_FWD", True)
+    use_nvfp4_fwd = env_flag("HALO_INKLING_NVFP4_FWD", True)
+    use_mxfp4_gu_fwd = env_flag("HALO_INKLING_MXFP4_GU_FWD", False)
     if use_mxfp4_bwd or use_mxfp4_gu_fwd:
         from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
+    if use_nvfp4_fwd:
+        from halo.kernels.grouped_mm_nvfp4_sm120 import quant_nvfp4_weights_3d  # noqa: PLC0415
 
     moe_modules = [m for m in model.modules() if hasattr(m, "_expert_base_proj")]
     n_moe = len(moe_modules)
-    # Keep outer sensitive layers in FP8 forward; middle ~67% use no-clip MXFP4 gate_up forward.
     edge_fp8 = max(1, n_moe // 6)
     quantized = 0
     freed_bytes = 0
     for moe_idx, module in enumerate(moe_modules):
-        allow_mxfp4_gu = use_mxfp4_gu_fwd and (edge_fp8 <= moe_idx < n_moe - edge_fp8)
+        allow_mxfp4_gu = (not use_nvfp4_fwd) and use_mxfp4_gu_fwd and (edge_fp8 <= moe_idx < n_moe - edge_fp8)
         for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
             param = getattr(module, attr, None)
             if (
@@ -496,8 +498,12 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                 w = param.data
                 E, K, N = w.shape
                 scales = (w.abs().amax(dim=(1, 2)).float() / _FP8_MAX).clamp_min(1e-12).contiguous()
-                fwd_q = fwd_s = bwd_q = bwd_s = None
-                if allow_mxfp4_gu and attr == "gate_up_proj" and K % 128 == 0 and N % 128 == 0:
+                fwd_q = fwd_s = nv_q = nv_s = nv_gs = bwd_q = bwd_s = None
+                if use_nvfp4_fwd and attr in ("gate_up_proj", "down_proj") and K % 128 == 0 and N % 128 == 0:
+                    w_fwd_t = w.transpose(1, 2).contiguous()
+                    nv_q, nv_s, nv_gs = quant_nvfp4_weights_3d(w_fwd_t)
+                    del w_fwd_t
+                elif allow_mxfp4_gu and attr == "gate_up_proj" and K % 128 == 0 and N % 128 == 0:
                     w_fwd_t = w.transpose(1, 2).contiguous()
                     fwd_q, fwd_s = quant_mxfp4(w_fwd_t.view(E * N, K))
                     fwd_q = fwd_q.view(E, N, K // 2).contiguous()
@@ -509,14 +515,23 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                     bwd_q, bwd_s = quant_mxfp4(w.contiguous().view(E * K, N))
                     bwd_q = bwd_q.view(E, K, N // 2).contiguous()
                     bwd_s = bwd_s.view(E, K, N // 32).contiguous()
-                if fwd_q is not None:
+                if nv_q is not None:
+                    freed_bytes += w.numel() * w.element_size() - nv_q.numel() - nv_s.numel()
+                    param.data = nv_q
+                    setattr(param, "_halo_nvfp4_fwd_q", nv_q)
+                    setattr(param, "_halo_nvfp4_fwd_s", nv_s)
+                    setattr(param, "_halo_nvfp4_fwd_gs", nv_gs)
+                    setattr(param, "_halo_orig_k", K)
+                elif fwd_q is not None:
                     freed_bytes += w.numel() * w.element_size() - fwd_q.numel()
                     param.data = fwd_q
                     setattr(param, "_halo_mxfp4_fwd_q", fwd_q)
                     setattr(param, "_halo_mxfp4_fwd_s", fwd_s)
+                    setattr(param, "_halo_orig_k", K)
                 else:
                     freed_bytes += w.numel() * w.element_size() - w_fp8.numel() * w_fp8.element_size()
                     param.data = w_fp8
+                    setattr(param, "_halo_orig_k", K)
                 setattr(param, FP8_SCALE_ATTR, scales)
                 if bwd_q is not None:
                     setattr(param, "_halo_mxfp4_bwd_q", bwd_q)

@@ -364,6 +364,10 @@ class EPExpertComputeMixin:
             )
 
             if FUSE_FP8_EXPERTS:
+                if getattr(weight, "_halo_nvfp4_fwd_q", None) is not None:
+                    from halo.kernels.grouped_mm_nvfp4_sm120 import grouped_mm_nvfp4_sm120  # noqa: PLC0415
+
+                    return grouped_mm_nvfp4_sm120(x.to(out_dtype), weight, offs)
                 if getattr(weight, "_halo_mxfp4_fwd_q", None) is not None:
                     from halo.kernels.grouped_mm_mxfp4_sm120 import grouped_mm_mxfp4_sm120  # noqa: PLC0415
 
