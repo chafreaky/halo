@@ -33,6 +33,7 @@ from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
 from halo.models.families import inkling2
 from halo.models.families.inkling2 import (
+    UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
@@ -92,6 +93,41 @@ def test_the_patches_reach_minis_copies():
     assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
     assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
     assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
+
+
+def test_block_residual_entrypoint_offers_q1_mixed_dtype_but_not_q3_to_fusion(monkeypatch):
+    config = loop_modeling.Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    config._attn_implementation = "eager"
+    hidden = config.hidden_size
+    block_states = torch.randn(2, 5, 3, hidden, dtype=torch.bfloat16)
+    partial = torch.randn(2, 5, hidden, dtype=torch.float32)
+    calls = []
+
+    def fused(blocks, residual, query, eps):
+        calls.append((tuple(query.shape), blocks.dtype, residual.dtype, eps))
+        if query.numel() != hidden:
+            return None
+        return torch.full((*residual.shape[:-1], 1, hidden), -17.0, dtype=torch.float32)
+
+    monkeypatch.setattr(inkling2, "fused_block_attention_residual", fused)
+    monkeypatch.setenv("HALO_INKLING2_BLOCK_RESIDUAL_TRITON", "1")
+    q1 = loop_modeling.Inkling2LoopBlockAttentionResidual(config)
+    q1.query.requires_grad_(False)
+    q1_output = _block_attention_residual_forward(q1, block_states, partial)
+    assert len(q1_output) == 1
+    torch.testing.assert_close(q1_output[0], torch.full_like(partial, -17.0))
+
+    q3 = loop_modeling.Inkling2LoopBlockAttentionResidual(config, num_queries=3)
+    q3.query.requires_grad_(False)
+    q3_output = _block_attention_residual_forward(q3, block_states, partial)
+    q3_reference = UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD(q3, block_states, partial)
+    assert len(q3_output) == 3
+    for actual, expected in zip(q3_output, q3_reference, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
+    assert calls == [
+        ((hidden,), torch.bfloat16, torch.float32, q1.norm.variance_epsilon),
+        ((3, hidden), torch.bfloat16, torch.float32, q3.norm.variance_epsilon),
+    ]
 
 
 def test_the_message_residual_matches_upstreams_attention():
@@ -526,6 +562,7 @@ def test_expert_activation_fallback_preserves_softcap_hooks_and_gradients(dtype)
     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     torch.testing.assert_close(grad, expected_grad, rtol=0, atol=0)
 
+
 def test_expert_caps_preserve_instrumentation_installed_before_import(monkeypatch):
     cap_cls = loop_modeling.Inkling2LoopSoftcap
     original = cap_cls.forward
@@ -543,6 +580,7 @@ def test_expert_caps_preserve_instrumentation_installed_before_import(monkeypatc
     assert fresh._expert_caps(activation) is None
     zeros = torch.zeros(2, 5)
     torch.testing.assert_close(activation(zeros, zeros), torch.full_like(zeros, 0.5))
+
 
 def test_expert_warmup_skips_replaced_and_trainable_caps(monkeypatch):
     config = SimpleNamespace(model_type="inkling2_loop", mlp_gate_softcap=2.5, mlp_up_softcap=7.0)

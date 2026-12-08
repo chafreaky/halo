@@ -1,0 +1,54 @@
+"""The Q=1 residual kernel under Triton's CPU interpreter, including the decoder's mixed storage dtypes."""
+
+from __future__ import annotations
+
+from tests.common.repo import probe_findings
+
+_MARKER = "INKLING2_BLOCK_RESIDUAL_FINDINGS:"
+_PROBE = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import sys, types
+sys.modules["halo.kernels.hub_kernel_dispatch"] = types.ModuleType("halo.kernels.hub_kernel_dispatch")
+import torch
+from halo.kernels.inkling2_block_residual import _BlockResidual
+
+
+def one_case(batch, sequence, n_blocks, hidden, block_dtype, partial_dtype, seed):
+    torch.manual_seed(seed)
+    blocks = torch.randn(batch, sequence, n_blocks, hidden).to(block_dtype).requires_grad_()
+    partial = torch.randn(batch, sequence, hidden).to(partial_dtype).requires_grad_()
+    query = torch.randn(hidden, dtype=torch.float32)  # frozen Q=1 parameter
+    cotangent = torch.randn(batch, sequence, 1, hidden)
+
+    actual = _BlockResidual.apply(blocks, partial, query, 1e-6)
+    stacked = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
+    normalized = torch.nn.functional.rms_norm(stacked, (hidden,), eps=1e-6)
+    probabilities = (normalized @ query[:, None] * hidden**-0.5).softmax(dim=-2)
+    expected = probabilities.transpose(-1, -2) @ normalized
+    actual_grads = torch.autograd.grad(actual, (blocks, partial), cotangent)
+    expected_grads = torch.autograd.grad(expected, (blocks, partial), cotangent)
+
+    if not torch.allclose(actual, expected, rtol=2e-4, atol=2e-4):
+        return [f"output mismatch B={batch} H={hidden} {block_dtype}/{partial_dtype}"]
+    if any(not torch.allclose(a, e, rtol=5e-4, atol=5e-4) for a, e in zip(actual_grads, expected_grads, strict=True)):
+        return [f"gradient mismatch B={batch} H={hidden} {block_dtype}/{partial_dtype}"]
+    if actual_grads[0].dtype != block_dtype or actual_grads[1].dtype != partial_dtype:
+        return [f"gradient dtype mismatch B={batch} {actual_grads[0].dtype}/{actual_grads[1].dtype}"]
+    if not all(torch.isfinite(grad).all() for grad in actual_grads):
+        return [f"non-finite gradient B={batch} H={hidden}"]
+    return []
+
+
+findings = []
+for index, (batch, block_dtype, partial_dtype) in enumerate(
+    ((1, torch.bfloat16, torch.float32), (8, torch.bfloat16, torch.float32), (2, torch.float32, torch.bfloat16))
+):
+    findings += one_case(batch, 3, 4, 32, block_dtype, partial_dtype, index + 21)
+print("INKLING2_BLOCK_RESIDUAL_FINDINGS:" + "|".join(findings))
+"""
+
+
+def test_mixed_dtype_forward_and_gradients_match_under_triton_interpreter():
+    findings = probe_findings(_PROBE, _MARKER)
+    assert not findings, "\n".join(findings)

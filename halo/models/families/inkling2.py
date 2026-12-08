@@ -18,6 +18,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag
 from halo.kernels.gated_residual import inkling2_message_gate_mix, warm_inkling2_message_gate_mix
 from halo.kernels.inkling_gate_pair import STAGE_GATE_PAIR, pack_gate_pair
+from halo.kernels.inkling2_block_residual import fused_block_attention_residual
 from halo.kernels.softcapped_swiglu import SUPPORTED_DTYPES as SWIGLU_DTYPES
 from halo.kernels.softcapped_swiglu import SoftcappedSwiGLU, warm_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -196,6 +197,22 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls."""
+    if env_flag("HALO_INKLING2_BLOCK_RESIDUAL_TRITON", False):
+        norm_classes = (
+            inkling2_modeling.Inkling2UnweightedRMSNorm,
+            inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,
+        )
+        eps = getattr(self.norm, "variance_epsilon", None)
+        if (
+            type(self.norm) in norm_classes
+            and type(eps) in (float, int)
+            and not _has_module_hooks(self)
+            and not _has_module_hooks(self.norm)
+        ):
+            fused = fused_block_attention_residual(block_states, partial_block_states, self.query, eps)
+            if fused is not None:
+                return fused.unbind(-2)
+
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
