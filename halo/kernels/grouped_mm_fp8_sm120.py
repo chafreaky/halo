@@ -205,6 +205,35 @@ def grouped_mm_fp8_sm120(
     return _FrozenFP8GroupedMM.apply(mat_a, w_fp8, w_scales, offs.to(torch.int32))
 
 
+_QUANTIZED_COUNT = 0
+
+
+def maybe_quantize_frozen_expert_param(param: torch.Tensor) -> torch.Tensor | None:
+    """Lazily quantize a frozen 3D BF16 expert weight in-place on SM120 and return its FP32 per-expert scales."""
+    global _QUANTIZED_COUNT
+    if param.dtype == _FP8_DTYPE:
+        return getattr(param, FP8_SCALE_ATTR, None)
+    if (
+        not FUSE_FP8_EXPERTS
+        or param.requires_grad
+        or not param.is_cuda
+        or param.dtype != torch.bfloat16
+        or param.ndim != 3
+        or torch.cuda.get_device_capability(param.device) != (12, 0)
+    ):
+        return None
+    with torch.no_grad():
+        w = param.data
+        scales = (w.abs().amax(dim=(1, 2)).float() / _FP8_MAX).clamp_min(1e-12).contiguous()
+        w_fp8 = (w.float() / scales[:, None, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+        param.data = w_fp8
+        setattr(param, FP8_SCALE_ATTR, scales)
+        _QUANTIZED_COUNT += 1
+        if _QUANTIZED_COUNT == 1:
+            logger.info("Lazily quantizing frozen SM120 MoE expert weights to FP8 in-place")
+    return scales
+
+
 def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     """Quantize frozen 3D BF16 MoE expert weights to FP8 in-place on SM120, freeing half their VRAM."""
     if not FUSE_FP8_EXPERTS or not torch.cuda.is_available():

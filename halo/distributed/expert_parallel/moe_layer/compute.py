@@ -312,12 +312,17 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
         weight = getattr(self, weight_attr)
-        if weight.dtype == torch.float8_e4m3fn:
-            from halo.kernels.grouped_mm_fp8_sm120 import FP8_SCALE_ATTR, grouped_mm_fp8_sm120  # noqa: PLC0415
+        if offs is not None and not weight.requires_grad and weight.is_cuda and weight.ndim == 3:
+            from halo.kernels.grouped_mm_fp8_sm120 import (  # noqa: PLC0415
+                FUSE_FP8_EXPERTS,
+                grouped_mm_fp8_sm120,
+                maybe_quantize_frozen_expert_param,
+            )
 
-            scales = getattr(weight, FP8_SCALE_ATTR, None)
-            if scales is not None and offs is not None:
-                return grouped_mm_fp8_sm120(x.to(out_dtype), weight, scales, offs)
+            if FUSE_FP8_EXPERTS:
+                scales = maybe_quantize_frozen_expert_param(weight)
+                if scales is not None:
+                    return grouped_mm_fp8_sm120(x.to(out_dtype), weight, scales, offs)
         return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(
