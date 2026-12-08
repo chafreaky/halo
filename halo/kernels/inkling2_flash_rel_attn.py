@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.inkling2_flash_rel_attn_cuda import get_flash_rel_cuda_ext
 
 FUSE_FLASH_REL_ATTN = env_flag("HALO_INKLING_FLASH_REL_ATTN", True)
 
@@ -748,27 +749,44 @@ class _FlashRelAttnFn(torch.autograd.Function):
         lse = torch.empty((b, h, s), device=q.device, dtype=torch.float32)
 
         num_m = triton.cdiv(s, block_m)
-        scratch = torch.empty((b * h * num_m, block_m, w_scratch), device=q.device, dtype=q.dtype)
-
-        _flash_rel_attn_fwd[(num_m, b * h)](
-            q, k, v, rel_states, proj, sinks_3d, first_key, valid_t, block_min_k, out_bhsd, lse, scratch,
-            *q.stride(),
-            *k.stride(),
-            *v.stride(),
-            *rel_states.stride(),
-            *proj.stride(),
-            *sinks_3d.stride(),
-            *first_key.stride(),
-            *valid_t.stride(),
-            *block_min_k.stride(),
-            *out_bhsd.stride(),
-            *lse.stride(),
-            s, rel_extent, scaling,
-            H=h, GQA_GROUP=gqa_group, HEAD_DIM=d, D_REL=d_rel,
-            HAS_VALID=has_valid,
-            BLOCK_M=block_m, BLOCK_N=block_n, W_SCRATCH=w_scratch,
-            num_warps=4, num_stages=3,
+        cuda_ext = (
+            get_flash_rel_cuda_ext(q.device)
+            if (
+                d == 128
+                and d_rel == 16
+                and q.dtype == torch.bfloat16
+                and first_key.dtype == torch.int32
+                and valid_t.dtype == torch.int32
+            )
+            else None
         )
+        if cuda_ext is not None:
+            cuda_ext.flash_rel_attn_fwd_cuda(
+                q, k, v, rel_states, proj, sinks_3d, first_key, valid_t, block_min_k, out_bhsd, lse,
+                scaling, has_valid,
+            )
+        else:
+            scratch = torch.empty((b * h * num_m, block_m, w_scratch), device=q.device, dtype=q.dtype)
+
+            _flash_rel_attn_fwd[(num_m, b * h)](
+                q, k, v, rel_states, proj, sinks_3d, first_key, valid_t, block_min_k, out_bhsd, lse, scratch,
+                *q.stride(),
+                *k.stride(),
+                *v.stride(),
+                *rel_states.stride(),
+                *proj.stride(),
+                *sinks_3d.stride(),
+                *first_key.stride(),
+                *valid_t.stride(),
+                *block_min_k.stride(),
+                *out_bhsd.stride(),
+                *lse.stride(),
+                s, rel_extent, scaling,
+                H=h, GQA_GROUP=gqa_group, HEAD_DIM=d, D_REL=d_rel,
+                HAS_VALID=has_valid,
+                BLOCK_M=block_m, BLOCK_N=block_n, W_SCRATCH=w_scratch,
+                num_warps=4, num_stages=3,
+            )
 
         ctx.save_for_backward(q, k, v, out_bshd, lse, rel_states, proj, sinks_3d, first_key, valid_t if has_valid else None, block_min_k)
         ctx.scaling = scaling
@@ -811,23 +829,41 @@ class _FlashRelAttnFn(torch.autograd.Function):
             s, H=h, HEAD_DIM=d, BLOCK_M=block_m, COMPUTE_DSINKS=needs_sinks, num_warps=4,
         )
 
+        cuda_ext = (
+            get_flash_rel_cuda_ext(q.device)
+            if (
+                d == 128
+                and d_rel == 16
+                and q.dtype == torch.bfloat16
+                and first_key.dtype == torch.int32
+                and valid_t.dtype == torch.int32
+            )
+            else None
+        )
+
         dq = None
         drel = None
         if needs_q or needs_rel:
             dq = torch.empty_like(q)
             drel = torch.empty_like(rel_states) if needs_rel else rel_states
-            scratch_q = torch.empty((b * h * num_m, block_m, w_scratch), device=q.device, dtype=q.dtype)
+            if cuda_ext is not None:
+                cuda_ext.flash_rel_attn_bwd_dq_drel_cuda(
+                    q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t, block_min_k,
+                    dq, drel, ctx.scaling, has_valid, needs_rel,
+                )
+            else:
+                scratch_q = torch.empty((b * h * num_m, block_m, w_scratch), device=q.device, dtype=q.dtype)
 
-            _flash_rel_attn_bwd_dq_drel[(num_m, b * h)](
-                q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t, block_min_k, dq, drel, scratch_q,
-                *q.stride(), *k.stride(), *v.stride(), *grad_out_bhsd.stride(), *lse.stride(),
-                *rel_states.stride(), *proj.stride(), *first_key.stride(), *valid_t.stride(), *block_min_k.stride(),
-                *dq.stride(), *drel.stride(),
-                s, rel_extent, ctx.scaling,
-                H=h, GQA_GROUP=gqa_group, HEAD_DIM=d, D_REL=d_rel,
-                HAS_VALID=has_valid, NEEDS_DREL=needs_rel, BLOCK_M=block_m, BLOCK_N=block_n, W_SCRATCH=w_scratch,
-                num_warps=4, num_stages=2,
-            )
+                _flash_rel_attn_bwd_dq_drel[(num_m, b * h)](
+                    q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t, block_min_k, dq, drel, scratch_q,
+                    *q.stride(), *k.stride(), *v.stride(), *grad_out_bhsd.stride(), *lse.stride(),
+                    *rel_states.stride(), *proj.stride(), *first_key.stride(), *valid_t.stride(), *block_min_k.stride(),
+                    *dq.stride(), *drel.stride(),
+                    s, rel_extent, ctx.scaling,
+                    H=h, GQA_GROUP=gqa_group, HEAD_DIM=d, D_REL=d_rel,
+                    HAS_VALID=has_valid, NEEDS_DREL=needs_rel, BLOCK_M=block_m, BLOCK_N=block_n, W_SCRATCH=w_scratch,
+                    num_warps=4, num_stages=2,
+                )
             if not needs_q:
                 dq = None
             if not needs_rel:
@@ -838,7 +874,29 @@ class _FlashRelAttnFn(torch.autograd.Function):
         if needs_k or needs_v:
             has_window = ctx.sliding_window is not None
             win = int(ctx.sliding_window) if has_window else 0
-            if gqa_group > 1 and b * kv_h * num_n < 384:
+            if cuda_ext is not None:
+                use_per_head = gqa_group > 1 and b * kv_h * num_n < 2048
+                if use_per_head:
+                    dk_h = torch.empty((b, h, s, d), device=k.device, dtype=k.dtype)
+                    dv_h = torch.empty((b, h, s, d), device=v.device, dtype=v.dtype)
+                    cuda_ext.flash_rel_attn_bwd_dkdv_cuda(
+                        q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t,
+                        dk_h, dv_h, ctx.scaling, win, has_valid, True,
+                    )
+                    dk = dk_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(k.dtype) if needs_k else None
+                    dv = dv_h.view(b, kv_h, gqa_group, s, d).sum(dim=2, dtype=torch.float32).to(v.dtype) if needs_v else None
+                else:
+                    dk = torch.empty_like(k)
+                    dv = torch.empty_like(v)
+                    cuda_ext.flash_rel_attn_bwd_dkdv_cuda(
+                        q, k, v, grad_out_bhsd, lse, delta, rel_states, proj, first_key, valid_t,
+                        dk, dv, ctx.scaling, win, has_valid, False,
+                    )
+                    if not needs_k:
+                        dk = None
+                    if not needs_v:
+                        dv = None
+            elif gqa_group > 1 and b * kv_h * num_n < 384:
                 dk_h = torch.empty((b, h, s, d), device=k.device, dtype=k.dtype)
                 dv_h = torch.empty((b, h, s, d), device=v.device, dtype=v.dtype)
                 scratch_k = torch.empty((b * h * num_n, block_m, w_scratch), device=q.device, dtype=q.dtype)
