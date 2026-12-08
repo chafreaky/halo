@@ -1,0 +1,14 @@
+{
+  "rtx-stable-nsys-1k1-01": {
+    "largest_gap_ms": 44.130269,
+    "next_gpu_activity": "vectorized_gather_kernel",
+    "longest_overlapping_runtime_call": "cudaEventQuery_v3020",
+    "overlap_ms": 0.83405
+  },
+  "rtx-single-scan-nsys-01": {
+    "largest_gap_ms": 150.288291,
+    "next_gpu_activity": "vectorized_gather_kernel",
+    "longest_overlapping_runtime_call": "cudaEventQuery_v3020",
+    "overlap_ms": 131.811533
+  }
+}
