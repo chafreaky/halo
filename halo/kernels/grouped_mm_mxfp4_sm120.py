@@ -80,6 +80,101 @@ def _quant_mxfp4_kernel(
     tl.store(s_ptr + row * k_groups + offs_b, exp_i.to(tl.uint8), mask=b_mask)
 
 
+@triton.jit
+def _quant_mxfp4_mse_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    M,
+    K: tl.constexpr,
+    x_stride_m,
+    BLOCKS_PER_CTA: tl.constexpr,
+):
+    """Offline MSE-optimal E8M0 MXFP4 quantization for frozen weights: picks floor vs ceil E8M0 scale per 32-elem block."""
+    row = tl.program_id(0).to(tl.int64)
+    blk_start = tl.program_id(1) * BLOCKS_PER_CTA
+    offs_b = blk_start + tl.arange(0, BLOCKS_PER_CTA)
+    k_groups: tl.constexpr = K // 32
+    b_mask = offs_b < k_groups
+
+    pair_idx = tl.arange(0, 16)
+    k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
+    k_odd = k_even + 1
+    x_e = tl.load(x_ptr + row * x_stride_m + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
+    x_o = tl.load(x_ptr + row * x_stride_m + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
+
+    amax = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+    scaled_max = tl.maximum(amax / 6.0, 1e-30)
+    exp_hi = tl.clamp(tl.math.ceil(tl.math.log2(scaled_max)) + 127.0, 1.0, 254.0).to(tl.int32)
+    exp_lo = tl.maximum(exp_hi - 1, 1)
+
+    # Candidate 1: exp_hi (ceil)
+    inv_hi = ((254 - exp_hi) << 23).to(tl.float32, bitcast=True)
+    sc_hi = (exp_hi << 23).to(tl.float32, bitcast=True)
+    pk_hi = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp, 0, 0, 0}; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_hi[:, None], x_o * inv_hi[:, None]],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    f16_hi = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 b0; .reg .b8 b1; .reg .b8 b2; .reg .b8 b3; mov.b32 {b0, b1, b2, b3}, $1; cvt.rn.f16x2.e2m1x2 $0, b0; }",
+        constraints="=r,r",
+        args=[pk_hi],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    re_hi = (f16_hi & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32) * sc_hi[:, None]
+    ro_hi = (f16_hi >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32) * sc_hi[:, None]
+    err_hi = tl.sum((x_e - re_hi) * (x_e - re_hi) + (x_o - ro_hi) * (x_o - ro_hi), axis=1)
+
+    # Candidate 2: exp_lo (ceil - 1, clips rare outliers to gain 2x resolution on the other 31 weights)
+    inv_lo = ((254 - exp_lo) << 23).to(tl.float32, bitcast=True)
+    sc_lo = (exp_lo << 23).to(tl.float32, bitcast=True)
+    pk_lo = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp, 0, 0, 0}; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_lo[:, None], x_o * inv_lo[:, None]],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    f16_lo = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 b0; .reg .b8 b1; .reg .b8 b2; .reg .b8 b3; mov.b32 {b0, b1, b2, b3}, $1; cvt.rn.f16x2.e2m1x2 $0, b0; }",
+        constraints="=r,r",
+        args=[pk_lo],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    re_lo = (f16_lo & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32) * sc_lo[:, None]
+    ro_lo = (f16_lo >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32) * sc_lo[:, None]
+    err_lo = tl.sum((x_e - re_lo) * (x_e - re_lo) + (x_o - ro_lo) * (x_o - ro_lo), axis=1)
+
+    use_lo = err_lo < err_hi
+    best_exp = tl.where(use_lo, exp_lo, exp_hi)
+    best_pk = tl.where(use_lo[:, None], pk_lo, pk_hi).to(tl.uint8)
+
+    out_k = offs_b[:, None] * 16 + pair_idx[None, :]
+    tl.store(q_ptr + row * (K // 2) + out_k, best_pk, mask=b_mask[:, None])
+    tl.store(s_ptr + row * k_groups + offs_b, best_exp.to(tl.uint8), mask=b_mask)
+
+
+def quant_mxfp4_weights_mse(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    q = torch.empty((m, k // 2), device=x.device, dtype=torch.uint8)
+    s = torch.empty((m, k // 32), device=x.device, dtype=torch.uint8)
+    if m == 0 or k == 0:
+        return q, s
+    bpc = 16
+    grid = (m, triton.cdiv(k // 32, bpc))
+    _quant_mxfp4_mse_kernel[grid](x, q, s, m, K=k, x_stride_m=x.stride(0), BLOCKS_PER_CTA=bpc, num_warps=4)
+    return q, s
+
+
 def quant_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     m, k = x.shape
     q = torch.empty((m, k // 2), device=x.device, dtype=torch.uint8)
