@@ -118,6 +118,11 @@ def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
 
+def inkling_retained_layers() -> bool:
+    """Allow measured, single-GPU decoder-tape retention inside an Inkling reentrant SFT checkpoint."""
+    return env_flag("HALO_INKLING_RETAINED_LAYERS")
+
+
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
