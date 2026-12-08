@@ -1,4 +1,4 @@
-"""Fused unweighted RMSNorm + BF16 pair packing for Inkling 2 Loop's message gates.
+"""Fused unweighted/weighted RMSNorm + BF16 pair packing for Inkling 2 Loop's message gates.
 
 Replaces ``pack_gate_pair(self.norm(hidden), self.norm(message), bf16)`` (two FP32
 FusedRmsNorm calls + one pack kernel + two 90 MiB saved FP32 inputs) with a single
@@ -29,11 +29,13 @@ def _pack_pair_kernel(Left, Right, Out, N, Width, BLOCK: tl.constexpr):
 def _norm_pack_pair_fwd(
     Left_ptr,
     Right_ptr,
+    Weight_ptr,
     Out_ptr,
     InvRmsL_ptr,
     InvRmsR_ptr,
     rows,
     eps,
+    HAS_WEIGHT: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -48,9 +50,16 @@ def _norm_pack_pair_fwd(
     inv_l = tl.rsqrt(tl.sum(left * left, 0) / WIDTH + eps)
     inv_r = tl.rsqrt(tl.sum(right * right, 0) / WIDTH + eps)
 
+    out_l = left * inv_l
+    out_r = right * inv_r
+    if HAS_WEIGHT:
+        w = tl.load(Weight_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+        out_l = out_l * w
+        out_r = out_r * w
+
     out_base = row * (2 * WIDTH) + cols
-    tl.store(Out_ptr + out_base, (left * inv_l).to(Out_ptr.dtype.element_ty), mask=mask)
-    tl.store(Out_ptr + out_base + WIDTH, (right * inv_r).to(Out_ptr.dtype.element_ty), mask=mask)
+    tl.store(Out_ptr + out_base, out_l.to(Out_ptr.dtype.element_ty), mask=mask)
+    tl.store(Out_ptr + out_base + WIDTH, out_r.to(Out_ptr.dtype.element_ty), mask=mask)
     tl.store(InvRmsL_ptr + row, inv_l)
     tl.store(InvRmsR_ptr + row, inv_r)
 
@@ -59,12 +68,14 @@ def _norm_pack_pair_fwd(
 def _norm_pack_pair_bwd(
     Left_ptr,
     Right_ptr,
+    Weight_ptr,
     InvRmsL_ptr,
     InvRmsR_ptr,
     GradOut_ptr,
     GradLeft_ptr,
     GradRight_ptr,
     rows,
+    HAS_WEIGHT: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_H: tl.constexpr,
     NEEDS_LEFT: tl.constexpr,
@@ -76,10 +87,15 @@ def _norm_pack_pair_bwd(
     base = row * WIDTH + cols
     grad_base = row * (2 * WIDTH) + cols
 
+    if HAS_WEIGHT:
+        w = tl.load(Weight_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+
     if NEEDS_LEFT:
         left = tl.load(Left_ptr + base, mask=mask, other=0.0).to(tl.float32)
         inv_l = tl.load(InvRmsL_ptr + row)
         dy_l = tl.load(GradOut_ptr + grad_base, mask=mask, other=0.0).to(tl.float32)
+        if HAS_WEIGHT:
+            dy_l = dy_l * w
         norm_l = left * inv_l
         proj_l = tl.sum(dy_l * norm_l, 0) / WIDTH
         dx_l = inv_l * (dy_l - norm_l * proj_l)
@@ -89,6 +105,8 @@ def _norm_pack_pair_bwd(
         right = tl.load(Right_ptr + base, mask=mask, other=0.0).to(tl.float32)
         inv_r = tl.load(InvRmsR_ptr + row)
         dy_r = tl.load(GradOut_ptr + grad_base + WIDTH, mask=mask, other=0.0).to(tl.float32)
+        if HAS_WEIGHT:
+            dy_r = dy_r * w
         norm_r = right * inv_r
         proj_r = tl.sum(dy_r * norm_r, 0) / WIDTH
         dx_r = inv_r * (dy_r - norm_r * proj_r)
@@ -111,39 +129,45 @@ class _PackPair(torch.autograd.Function):
 
 class _NormPackPair(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, left: torch.Tensor, right: torch.Tensor, eps: float):
+    def forward(ctx, left: torch.Tensor, right: torch.Tensor, weight: torch.Tensor | None, eps: float):
         width = left.shape[-1]
         rows = left.numel() // width
         out = left.new_empty((*left.shape[:-1], 2 * width), dtype=torch.bfloat16)
         inv_l = torch.empty((rows,), device=left.device, dtype=torch.float32)
         inv_r = torch.empty((rows,), device=left.device, dtype=torch.float32)
+        has_weight = weight is not None
+        w_t = weight.contiguous() if has_weight else left
         block_h = triton.next_power_of_2(width)
         with torch.cuda.device(left.device):
             _norm_pack_pair_fwd[(rows,)](
-                left, right, out, inv_l, inv_r, rows, float(eps), WIDTH=width, BLOCK_H=block_h, num_warps=8
+                left, right, w_t, out, inv_l, inv_r, rows, float(eps),
+                HAS_WEIGHT=has_weight, WIDTH=width, BLOCK_H=block_h, num_warps=8,
             )
-        ctx.save_for_backward(left, right, inv_l, inv_r)
+        ctx.save_for_backward(left, right, weight if has_weight else None, inv_l, inv_r)
         ctx.width = width
+        ctx.has_weight = has_weight
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        left, right, inv_l, inv_r = ctx.saved_tensors
+        left, right, weight, inv_l, inv_r = ctx.saved_tensors
         needs_l, needs_r = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if not (needs_l or needs_r):
-            return None, None, None
+            return None, None, None, None
         grad_out = grad_out.contiguous()
         width = ctx.width
         rows = left.numel() // width
         dx_l = torch.empty_like(left) if needs_l else left
         dx_r = torch.empty_like(right) if needs_r else right
+        w_t = weight if ctx.has_weight else left
         block_h = triton.next_power_of_2(width)
         with torch.cuda.device(left.device):
             _norm_pack_pair_bwd[(rows,)](
-                left, right, inv_l, inv_r, grad_out, dx_l, dx_r, rows,
-                WIDTH=width, BLOCK_H=block_h, NEEDS_LEFT=needs_l, NEEDS_RIGHT=needs_r, num_warps=8,
+                left, right, w_t, inv_l, inv_r, grad_out, dx_l, dx_r, rows,
+                HAS_WEIGHT=ctx.has_weight, WIDTH=width, BLOCK_H=block_h,
+                NEEDS_LEFT=needs_l, NEEDS_RIGHT=needs_r, num_warps=8,
             )
-        return dx_l if needs_l else None, dx_r if needs_r else None, None
+        return dx_l if needs_l else None, dx_r if needs_r else None, None, None
 
 
 def pack_gate_pair(left, right, dtype):
@@ -173,7 +197,13 @@ def pack_gate_pair(left, right, dtype):
     return _PackPair.apply(left, right)
 
 
-def fused_norm_pack_pair(left: torch.Tensor, right: torch.Tensor, eps: float, dtype: torch.dtype):
+def fused_norm_pack_pair(
+    left: torch.Tensor,
+    right: torch.Tensor,
+    eps: float,
+    dtype: torch.dtype,
+    weight: torch.Tensor | None = None,
+):
     if (
         not STAGE_GATE_PAIR
         or torch.compiler.is_compiling()
@@ -189,6 +219,7 @@ def fused_norm_pack_pair(left: torch.Tensor, right: torch.Tensor, eps: float, dt
         or left.shape != right.shape
         or not left.is_contiguous()
         or not right.is_contiguous()
+        or (weight is not None and (weight.requires_grad or not weight.is_cuda or weight.shape != (left.shape[-1],)))
         or torch.is_inference_mode_enabled()
         or torch.jit.is_tracing()
         or torch._C._are_functorch_transforms_active()
@@ -197,4 +228,4 @@ def fused_norm_pack_pair(left: torch.Tensor, right: torch.Tensor, eps: float, dt
         or torch._C._len_torch_function_stack()
     ):
         return None
-    return _NormPackPair.apply(left, right, float(eps))
+    return _NormPackPair.apply(left, right, weight, float(eps))

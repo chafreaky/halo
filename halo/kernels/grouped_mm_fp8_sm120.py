@@ -36,22 +36,14 @@ def _quant_row_fp8_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK_K)
-    amax = tl.zeros((), dtype=tl.float32)
-    for k_start in range(0, K, BLOCK_K):
-        k = k_start + offs
-        mask = k < K
-        x = tl.load(X_ptr + row * x_stride_m + k * x_stride_k, mask=mask, other=0.0).to(tl.float32)
-        amax = tl.maximum(amax, tl.max(tl.abs(x), axis=0))
+    offs_k = tl.arange(0, BLOCK_K)
+    mask = offs_k < K
+    x = tl.load(X_ptr + row * x_stride_m + offs_k * x_stride_k, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(x), axis=0)
     scale = tl.maximum(amax / 448.0, 1e-12)
-    inv_scale = 1.0 / scale
+    q = tl.clamp(x / scale, -448.0, 448.0).to(Q_ptr.dtype.element_ty)
+    tl.store(Q_ptr + row * K + offs_k, q, mask=mask)
     tl.store(S_ptr + row, scale)
-    for k_start in range(0, K, BLOCK_K):
-        k = k_start + offs
-        mask = k < K
-        x = tl.load(X_ptr + row * x_stride_m + k * x_stride_k, mask=mask, other=0.0).to(tl.float32)
-        q = tl.clamp(x * inv_scale, -448.0, 448.0).to(Q_ptr.dtype.element_ty)
-        tl.store(Q_ptr + row * K + k, q, mask=mask)
 
 
 def quant_row_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -60,9 +52,10 @@ def quant_row_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     s = torch.empty((m,), device=x.device, dtype=torch.float32)
     if m == 0 or k == 0:
         return q, s
-    bk = 256 if k >= 512 else triton.next_power_of_2(k)
+    bk = triton.next_power_of_2(k)
+    nw = 8 if bk >= 4096 else 4
     _quant_row_fp8_kernel[(m,)](
-        x, q, s, m, K=k, x_stride_m=x.stride(0), x_stride_k=x.stride(1), BLOCK_K=bk, num_warps=4
+        x, q, s, m, K=k, x_stride_m=x.stride(0), x_stride_k=x.stride(1), BLOCK_K=bk, num_warps=nw
     )
     return q, s
 

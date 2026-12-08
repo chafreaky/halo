@@ -68,7 +68,7 @@ def _block_residual_mq_bwd(
     blocks_ptr,
     partial_ptr,
     query_ptr,
-    output_ptr,
+    grad_dot_out_ptr,
     lse_ptr,
     grad_output_ptr,
     grad_blocks_ptr,
@@ -99,13 +99,13 @@ def _block_residual_mq_bwd(
     grad_normalized = tl.zeros((BLOCK_H,), tl.float32)
     for q_idx in range(num_q):
         query = tl.load(query_ptr + q_idx * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-        out_q = tl.load(output_ptr + (row * num_q + q_idx) * hidden + cols, mask=mask, other=0.0).to(tl.float32)
         grad_q = tl.load(grad_output_ptr + (row * num_q + q_idx) * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+        gdo_q = tl.load(grad_dot_out_ptr + row * num_q + q_idx)
         lse_q = tl.load(lse_ptr + row * num_q + q_idx)
 
         score = tl.sum(normalized * query, 0) * scale
         prob = tl.exp(score - lse_q)
-        d_dot = tl.sum(grad_q * (normalized - out_q), 0)
+        d_dot = tl.sum(grad_q * normalized, 0) - gdo_q
         grad_normalized += prob * grad_q + (scale * prob * d_dot) * query
 
     rms_projection = tl.sum(grad_normalized * normalized, 0) / hidden
@@ -157,7 +157,7 @@ def _message_residual_fwd(
 def _message_residual_bwd(
     stacked_ptr,
     query_ptr,
-    output_ptr,
+    grad_dot_out_ptr,
     lse_ptr,
     grad_output_ptr,
     grad_stacked_ptr,
@@ -177,13 +177,13 @@ def _message_residual_bwd(
     grad_normalized = tl.zeros((BLOCK_H,), tl.float32)
     for q_idx in range(num_q):
         query = tl.load(query_ptr + q_idx * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-        out_q = tl.load(output_ptr + (row * num_q + q_idx) * hidden + cols, mask=mask, other=0.0).to(tl.float32)
         grad_q = tl.load(grad_output_ptr + (row * num_q + q_idx) * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+        gdo_q = tl.load(grad_dot_out_ptr + row * num_q + q_idx)
         lse_q = tl.load(lse_ptr + row * num_q + q_idx)
 
         score = tl.sum(normalized * query, 0) * scale
         prob = tl.exp(score - lse_q)
-        d_dot = tl.sum(grad_q * (normalized - out_q), 0)
+        d_dot = tl.sum(grad_q * normalized, 0) - gdo_q
         grad_normalized += prob * grad_q + (scale * prob * d_dot) * query
 
     tl.store(grad_stacked_ptr + (row * n_blocks + state) * hidden + cols, grad_normalized, mask=mask)
@@ -253,6 +253,7 @@ class _BlockResidual(torch.autograd.Function):
         rows = partial_block_states.numel() // ctx.hidden
         n_blocks = block_states.shape[-2]
         grad_output = grad_output.contiguous().view(rows, ctx.num_q, ctx.hidden)
+        grad_dot_out = (grad_output.float() * out).sum(dim=-1).contiguous()
         grad_blocks = torch.empty_like(block_states) if ctx.needs_block else block_states
         grad_partial = torch.empty_like(partial_block_states) if ctx.needs_partial else partial_block_states
         if ctx.needs_block or ctx.needs_partial:
@@ -260,7 +261,7 @@ class _BlockResidual(torch.autograd.Function):
                 block_states,
                 partial_block_states,
                 q_flat,
-                out,
+                grad_dot_out,
                 lse,
                 grad_output,
                 grad_blocks,
@@ -322,11 +323,12 @@ class _MessageResidual(torch.autograd.Function):
         n_blocks = stacked_states.shape[-2]
         rows = stacked_states.numel() // (n_blocks * hidden)
         grad_output = grad_output.contiguous().view(rows, ctx.num_q, hidden)
+        grad_dot_out = (grad_output.float() * out).sum(dim=-1).contiguous()
         grad_stacked = torch.empty_like(stacked_states)
         _message_residual_bwd[(rows, n_blocks)](
             stacked_states,
             q_flat,
-            out,
+            grad_dot_out,
             lse,
             grad_output,
             grad_stacked,

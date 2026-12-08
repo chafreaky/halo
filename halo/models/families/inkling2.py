@@ -278,15 +278,23 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     inputs against the weights it pins to fp32, which the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
     gate_input = None
-    if (
-        STAGE_GATE_PAIR
-        and type(self.norm) is inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm
-        and type(getattr(self.norm, "eps", None)) in (float, int)
-        and not _has_module_hooks(self.norm)
-    ):
-        gate_input = fused_norm_pack_pair(
-            hidden_states, message, float(self.norm.eps), self.down_proj.weight.dtype
-        )
+    if STAGE_GATE_PAIR and not _has_module_hooks(self.norm):
+        norm_eps = getattr(self.norm, "eps", None)
+        if norm_eps is None:
+            norm_eps = getattr(self.norm, "variance_epsilon", None)
+        norm_weight = getattr(self.norm, "weight", None)
+        if (
+            type(norm_eps) in (float, int)
+            and (norm_weight is None or (isinstance(norm_weight, torch.Tensor) and not norm_weight.requires_grad))
+            and type(self.norm)
+            in (
+                inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,
+                inkling2_loop_modeling.Inkling2LoopRMSNorm,
+            )
+        ):
+            gate_input = fused_norm_pack_pair(
+                hidden_states, message, float(norm_eps), self.down_proj.weight.dtype, weight=norm_weight
+            )
     if gate_input is None:
         if STAGE_GATE_PAIR:
             gate_input = pack_gate_pair(self.norm(hidden_states), self.norm(message), self.down_proj.weight.dtype)

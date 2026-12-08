@@ -455,7 +455,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
                     )
             elif len(self.calls) != len(self.measured):
                 self._invalidate()
-            elif self.admitted and torch.cuda.max_memory_reserved() > self.limit:
+            elif self.admitted and torch.cuda.max_memory_allocated() > self.limit:
                 self._back_off()
             elif self.phase == "verify" and self.results:
                 keys = list(self.results)
