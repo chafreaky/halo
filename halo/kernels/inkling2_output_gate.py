@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import functools
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -36,9 +39,15 @@ def _output_gate_backward(
     tl.store(grad_attention + index, (grad * gate).to(grad_attention.dtype.element_ty), mask)
 
 
+@functools.lru_cache(maxsize=16)
+def _report_gate_shape(shape):
+    logging.getLogger(__name__).info("Using fused Inkling output gate at shape %s", shape)
+
+
 class _OutputGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attention: torch.Tensor, logits: torch.Tensor, sigmoid_table: torch.Tensor) -> torch.Tensor:
+        _report_gate_shape(tuple(attention.shape))
         output = torch.empty_like(attention)
         _output_gate_forward[(triton.cdiv(attention.numel(), 256),)](
             logits, attention, sigmoid_table, output, attention.numel(), BLOCK=256, enable_fp_fusion=False
