@@ -1,0 +1,81 @@
+{
+  "loaded_bytes": 52792991744,
+  "ready_bytes": 51964879872,
+  "released_bf16_bytes": 4076863488,
+  "packed_bytes": 3248751616,
+  "surviving_bf16_parameters": 0,
+  "calls": {
+    "('base_model.model.model.language_model.layers.0.mlp', 'gate_up_proj')": {
+      "packed_fwd_calls": 52,
+      "packed_fwd_rows": 4112640,
+      "packed_dx_calls": 27,
+      "forward_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 50
+      },
+      "dx_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 25
+      },
+      "bf16_fallback_calls": 0,
+      "routed_rows": 4112640,
+      "max_routed_rows": 81920
+    },
+    "('base_model.model.model.language_model.layers.0.mlp', 'down_proj')": {
+      "packed_fwd_calls": 52,
+      "packed_fwd_rows": 4112640,
+      "packed_dx_calls": 27,
+      "forward_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 50
+      },
+      "dx_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 25
+      },
+      "bf16_fallback_calls": 0,
+      "routed_rows": 4112640,
+      "max_routed_rows": 81920
+    },
+    "('base_model.model.model.language_model.layers.20.mlp', 'gate_up_proj')": {
+      "packed_fwd_calls": 52,
+      "packed_fwd_rows": 4112640,
+      "packed_dx_calls": 27,
+      "forward_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 50
+      },
+      "dx_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 25
+      },
+      "bf16_fallback_calls": 0,
+      "routed_rows": 4112640,
+      "max_routed_rows": 81920
+    },
+    "('base_model.model.model.language_model.layers.20.mlp', 'down_proj')": {
+      "packed_fwd_calls": 52,
+      "packed_fwd_rows": 4112640,
+      "packed_dx_calls": 27,
+      "forward_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 50
+      },
+      "dx_by_rows": {
+        "128": 1,
+        "16512": 1,
+        "81920": 25
+      },
+      "bf16_fallback_calls": 0,
+      "routed_rows": 4112640,
+      "max_routed_rows": 81920
+    }
+  }
+}
