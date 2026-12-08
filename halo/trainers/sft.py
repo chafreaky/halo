@@ -351,24 +351,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     @staticmethod
     def _has_unsupported_model_hooks(base) -> bool:
-        """Permit only the framework's input-grad hook required by reentrant LoRA checkpointing."""
-        try:
-            input_embedding = base.get_input_embeddings()
-        except (AttributeError, NotImplementedError):
-            input_embedding = None
-        for module in base.modules():
-            if module._forward_pre_hooks or module._backward_hooks:
-                return True
-            for hook in module._forward_hooks.values():
-                fn = getattr(hook, "__func__", hook)
-                standard_input_grad_hook = (
-                    module is input_embedding
-                    and getattr(fn, "__name__", None) == "make_inputs_require_grads"
-                    and getattr(fn, "__module__", "") in {"transformers.modeling_utils", "peft.utils.other"}
-                )
-                if not standard_input_grad_hook:
-                    return True
-        return False
+        """The backbone still runs its hooks. The root output and bypassed head modules change."""
+        modules = [base, base.get_output_embeddings(), getattr(base, "logit_softcap", None)]
+        return any(
+            module is not None and (module._forward_pre_hooks or module._forward_hooks or module._backward_hooks)
+            for module in modules
+        )
 
     @staticmethod
     def _is_inkling_loop_softcapped(model) -> bool:
