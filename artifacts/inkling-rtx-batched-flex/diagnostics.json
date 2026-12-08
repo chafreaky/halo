@@ -1,0 +1,44 @@
+{
+  "run_id": "rtx-batched-flex-screen-01",
+  "classification": "Unpaired single-run diagnostics, stock from separate prior launches",
+  "points": {
+    "1024x8": {
+      "rate": 2578.595796814894,
+      "allocated_gib": 57.471802711486816,
+      "stock_median_rate": 1591.4301569659406,
+      "diagnostic_checks_against_archived_stock": {
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "step1_loss": {
+          "head": [
+            0.8451260328292847
+          ],
+          "band": [
+            0.8392872601747513,
+            0.8562425583600998
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    }
+  }
+}
