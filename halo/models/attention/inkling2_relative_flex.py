@@ -12,6 +12,14 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.inkling2_flash_rel_attn import (
+    FUSE_FLASH_REL_ATTN,
+    LowRankRelativeBias,
+    flash_rel_attn_bshd,
+    supports_flash_rel_attn,
+    warm_flash_rel_attn,
+)
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -201,6 +209,27 @@ def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, 
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
+def _cached_first_key_and_valid(
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    window: int | None,
+    batch: int,
+    length: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    key = ("flash_fk", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    first = _first_keys(position_ids, window, batch, length)
+    valid = None if padding_mask is None else padding_mask.bool().to(torch.int32)
+    cache[key] = (padding_mask, (first, valid))
+    return first, valid
+
+
 def inkling2_relative_flex_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -251,6 +280,31 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
             f"sinks; this call passes one of them."
         )
+    if isinstance(position_bias, LowRankRelativeBias):
+        rel_states, proj = position_bias
+        if supports_flash_rel_attn(query, key, value, rel_states, proj, sinks):
+            if position_ids is None:
+                position_ids = torch.arange(length, device=query.device).unsqueeze(0)
+            if attention_mask is not None and attention_mask.dim() != 2:
+                raise ValueError(
+                    f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}."
+                )
+            first_key, valid = _cached_first_key_and_valid(position_ids, attention_mask, sliding_window, batch, length)
+            with torch.autocast(query.device.type, enabled=False):
+                out = flash_rel_attn_bshd(
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj,
+                    sinks,
+                    first_key,
+                    valid,
+                    scaling,
+                    sliding_window=sliding_window,
+                )
+            return out, None
+        position_bias = position_bias.materialize()
     extent = position_bias.shape[-1]
     if position_bias.shape != (batch, query.shape[1], length, extent):
         raise ValueError(
@@ -358,6 +412,24 @@ def warm_inkling2_relative_flex_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if FUSE_FLASH_REL_ATTN and dtype in (torch.bfloat16, torch.float16):
+        d_rel = None
+        for module in model.modules():
+            if isinstance(module, _ATTENTION_CLASSES) and hasattr(module, "relative_position_bias"):
+                proj = getattr(module.relative_position_bias, "proj", None)
+                if isinstance(proj, torch.Tensor) and proj.ndim == 2 and not proj.requires_grad:
+                    d_rel = proj.shape[0]
+                    break
+        if d_rel is not None and d_rel >= 16 and (d_rel & (d_rel - 1)) == 0:
+            for call, has_full in sorted(calls.items(), key=str):
+                if call.head_dim in (64, 128) and call.heads % call.kv_heads == 0:
+                    warm_flash_rel_attn(
+                        device, dtype, call.heads, call.kv_heads, call.head_dim, d_rel, call.extent, call.scaling, has_full
+                    )
+            logger.info(
+                f"Compiled the {INKLING2_RELATIVE_FLEX} FlashRelAttn kernels of {len(calls)} signature(s)"
+            )
+            return
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # off the tile edge and past the relative range; two documents

@@ -18,6 +18,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag
 from halo.kernels.gated_residual import inkling2_message_gate_mix, warm_inkling2_message_gate_mix
 from halo.kernels.inkling2_block_residual import fused_block_attention_residual
+from halo.kernels.inkling2_flash_rel_attn import FUSE_FLASH_REL_ATTN, LowRankRelativeBias
 from halo.kernels.inkling2_output_gate import (
     FUSE_OUTPUT_GATE,
     inkling2_loop_output_gate,
@@ -485,6 +486,18 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
+        if (
+            FUSE_FLASH_REL_ATTN
+            and relative_states.is_cuda
+            and relative_states.dtype in (torch.bfloat16, torch.float16)
+            and self.proj.dtype == relative_states.dtype
+            and not self.proj.requires_grad
+            and relative_states.shape[-1] >= 16
+            and (relative_states.shape[-1] & (relative_states.shape[-1] - 1)) == 0
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            return LowRankRelativeBias(relative_states, self.proj)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
         return (relative_states @ self.proj).transpose(1, 2)
 
