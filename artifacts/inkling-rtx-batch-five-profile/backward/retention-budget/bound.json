@@ -1,0 +1,27 @@
+{
+  "target_saved_ms": 293.44955513636523,
+  "minimum_extra_calls": 15,
+  "cheapest_required_gib": 38.45884132385254,
+  "physical_extra_gib": 18.602137565612793,
+  "additional_gib_required_at_full_device": 19.856703758239746,
+  "all_calls_gib": 150.20300960540771,
+  "selected_calls_gib": 18.542232513427734,
+  "min_remaining_gib": 2.4379196166992188,
+  "max_remaining_gib": 4.8381853103637695,
+  "scenarios": [
+    {
+      "name": "current planner ceiling",
+      "extra_gib": 3.531611442565918,
+      "extra_calls": 1,
+      "optimistic_saved_gpu_ms": 24.95996,
+      "projected_throughput_gain_pct": 0.779271799848158
+    },
+    {
+      "name": "entire physical device",
+      "extra_gib": 18.602137565612793,
+      "extra_calls": 7,
+      "optimistic_saved_gpu_ms": 159.178742,
+      "projected_throughput_gain_pct": 5.1870596550263715
+    }
+  ]
+}
