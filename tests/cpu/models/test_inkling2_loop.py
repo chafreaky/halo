@@ -125,8 +125,8 @@ def test_block_residual_entrypoint_offers_q1_mixed_dtype_but_not_q3_to_fusion(mo
     for actual, expected in zip(q3_output, q3_reference, strict=True):
         torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
     assert calls == [
-        ((hidden,), torch.bfloat16, torch.float32, q1.norm.variance_epsilon),
-        ((3, hidden), torch.bfloat16, torch.float32, q3.norm.variance_epsilon),
+        ((hidden,), torch.bfloat16, torch.float32, q1.norm.eps),
+        ((3, hidden), torch.bfloat16, torch.float32, q3.norm.eps),
     ]
 
 

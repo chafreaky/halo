@@ -31,8 +31,20 @@ def one_case(batch, sequence, n_blocks, hidden, block_dtype, partial_dtype, seed
 
     if not torch.allclose(actual, expected, rtol=2e-4, atol=2e-4):
         return [f"output mismatch B={batch} H={hidden} {block_dtype}/{partial_dtype}"]
-    if any(not torch.allclose(a, e, rtol=5e-4, atol=5e-4) for a, e in zip(actual_grads, expected_grads, strict=True)):
-        return [f"gradient mismatch B={batch} H={hidden} {block_dtype}/{partial_dtype}"]
+    findings = []
+    for index, (actual_grad, expected_grad) in enumerate(zip(actual_grads, expected_grads, strict=True)):
+        if not torch.allclose(actual_grad, expected_grad, rtol=5e-4, atol=5e-4):
+            difference = (actual_grad.float() - expected_grad.float()).abs()
+            worst = int(difference.argmax())
+            findings.append(
+                f"gradient mismatch input={index} B={batch} H={hidden} "
+                f"{block_dtype}/{partial_dtype} max_abs={difference.max().item():.9g} "
+                f"actual={actual_grad.flatten()[worst].item():.9g} "
+                f"expected={expected_grad.flatten()[worst].item():.9g} "
+                f"max_index={worst} mismatches={int((difference > 5e-4 + 5e-4 * expected_grad.float().abs()).sum())}"
+            )
+    if findings:
+        return findings
     if actual_grads[0].dtype != block_dtype or actual_grads[1].dtype != partial_dtype:
         return [f"gradient dtype mismatch B={batch} {actual_grads[0].dtype}/{actual_grads[1].dtype}"]
     if not all(torch.isfinite(grad).all() for grad in actual_grads):

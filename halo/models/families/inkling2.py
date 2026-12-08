@@ -202,7 +202,11 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
             inkling2_modeling.Inkling2UnweightedRMSNorm,
             inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,
         )
-        eps = getattr(self.norm, "variance_epsilon", None)
+        # The pinned loop RMSNorm stores this as ``eps``. Keep the alternate field
+        # for the other supported Inkling implementation.
+        eps = getattr(self.norm, "eps", None)
+        if eps is None:
+            eps = getattr(self.norm, "variance_epsilon", None)
         if (
             type(self.norm) in norm_classes
             and type(eps) in (float, int)
