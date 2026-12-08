@@ -13,18 +13,28 @@ def mutated_gradient_metrics_kernel(
     entropy,
     prediction,
     divisor,
+    tanh_values,
+    normalization_scale,
     vocab: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    FUSE_EPILOGUE: tl.constexpr,
 ):
-    """Metrics from the CE-mutated row without modifying the buffer needed later for dX."""
+    """Reduce CE-buffer metrics and optionally transform it in place for dX."""
     row = tl.program_id(0)
     label = tl.load(labels + row)
     if label == -100:
         tl.store(entropy + row, 0.0)
         tl.store(prediction + row, 0)
+        if FUSE_EPILOGUE:
+            ignored_columns = tl.arange(0, BLOCK_V)
+            for block in range(tl.cdiv(vocab, BLOCK_V)):
+                ignored_offsets = block * BLOCK_V + ignored_columns
+                tl.store(gradient + row * vocab + ignored_offsets, 0.0, mask=ignored_offsets < vocab)
         return
 
     row_divisor = tl.load(divisor)
+    if FUSE_EPILOGUE:
+        row_normalization_scale = tl.load(normalization_scale)
     columns = tl.arange(0, BLOCK_V)
     row_pointer = gradient + row * vocab
     running_max = -float("inf")
@@ -36,6 +46,7 @@ def mutated_gradient_metrics_kernel(
         offsets = block * BLOCK_V + columns
         valid = offsets < vocab
         values = tl.load(row_pointer + offsets, mask=valid, other=-float("inf"))
+        ce_gradient = tl.where(valid, values, 0.0)
         values = values / row_divisor
         tile_max = tl.max(values, 0)
         tile_argmax = tl.min(tl.where(valid & (values == tile_max), offsets, vocab), 0)
@@ -51,6 +62,12 @@ def mutated_gradient_metrics_kernel(
             tl.where(tile_max == running_max, tl.minimum(running_argmax, tile_argmax), running_argmax),
         )
         running_max = next_max
+        if FUSE_EPILOGUE:
+            tanh_value = tl.load(tanh_values + row * vocab + offsets, mask=valid, other=0.0)
+            derivative = 1.0 - tanh_value * tanh_value
+            transformed = ce_gradient * derivative
+            transformed = transformed * row_normalization_scale
+            tl.store(row_pointer + offsets, transformed, mask=valid)
 
     row_entropy = running_max + tl.log(running_exp_sum) - running_weighted_sum / running_exp_sum
     tl.store(entropy + row, row_entropy)

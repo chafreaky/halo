@@ -12,6 +12,8 @@ import functools
 import torch
 import torch.nn.functional as F
 
+from halo.env import env_flag
+
 
 def _liger_cross_entropy_sum_inplace(
     logits: torch.Tensor, labels: torch.Tensor, *, softcap: float | None = None
@@ -92,6 +94,7 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
             raise ValueError("chunk_size must be positive")
         if softcap is None or softcap <= 0:
             raise ValueError("softcap must be positive")
+        fuse_epilogue = env_flag("HALO_INKLING_FROZEN_HEAD_FUSED_EPILOGUE")
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         flat_labels = labels.reshape(-1)
         valid = flat_labels != -100
@@ -134,8 +137,11 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
                 row_entropy,
                 row_prediction,
                 metric_divisor,
+                tanh_values,
+                normalization_scale,
                 logits.shape[-1],
                 BLOCK_V=METRIC_BLOCK_V,
+                FUSE_EPILOGUE=fuse_epilogue,
                 num_warps=4,
             )
             entropy_sum.add_((row_entropy * mask).sum())
@@ -144,10 +150,11 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
 
             # The CE kernel left sum-reduction dCE/dsoftcapped-logit in logits. Use that same buffer for dX before
             # any metric-only normalization; tanh_values retains the softcap derivative from this first projection.
-            tanh_values.square_().neg_().add_(1.0)
-            logits.mul_(tanh_values)
-            logits.masked_fill_(~mask[:, None], 0.0)
-            logits.mul_(normalization_scale)
+            if not fuse_epilogue:
+                tanh_values.square_().neg_().add_(1.0)
+                logits.mul_(tanh_values)
+                logits.masked_fill_(~mask[:, None], 0.0)
+                logits.mul_(normalization_scale)
             grad_hidden[start:end] = F.linear(logits.to(weight.dtype), weight.t()).to(hidden.dtype)
 
         ctx.save_for_backward(hidden, weight, labels, grad_hidden.view_as(hidden), denominator)
