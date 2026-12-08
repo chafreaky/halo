@@ -629,8 +629,19 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        cg_runner = getattr(self, "_inkling_cudagraph", None)
+        if cg_runner is None:
+            from halo.kernels.inkling2_cudagraph import InklingCUDAGraphRunner  # noqa: PLC0415
+
+            cg_runner = InklingCUDAGraphRunner()
+            self._inkling_cudagraph = cg_runner
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            loss = None
+            if not cg_runner.disabled:
+                prepared = self._prepare_inputs(inputs)
+                loss = cg_runner.step(self, model, prepared, num_items_in_batch=num_items_in_batch)
+            if loss is None:
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
