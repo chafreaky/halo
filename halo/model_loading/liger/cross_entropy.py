@@ -231,6 +231,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     kept_hidden_states,
                     self.lm_head.weight.detach(),
                     labels,
+                    chunk_size=512,
                     softcap=transform.softcap,
                     num_items_in_batch=num_items_in_batch,
                     shift_labels=True,
