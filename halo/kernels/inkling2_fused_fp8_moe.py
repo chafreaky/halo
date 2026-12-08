@@ -265,72 +265,52 @@ def _swiglu_quant_fp8_fwd_save_mxfp4_kernel(
     up_cap,
     inv_gate,
     inv_up,
-    G_CHUNK: tl.constexpr,
+    BLOCK_G: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     w_groups: tl.constexpr = W // 32
+    offs_b = tl.arange(0, BLOCK_G)
+    b_mask = offs_b < w_groups
     pair_idx = tl.arange(0, 16)
     base_in = row * (2 * W)
     base_q = row * W
     base_s = row * (2 * w_groups)
 
-    # Pass 1: compute SwiGLU, save gate_up in MXFP4, track y_amax
-    y_amax = 0.0
-    for g0 in range(0, w_groups, G_CHUNK):
-        offs_b = g0 + tl.arange(0, G_CHUNK)
-        b_mask = offs_b < w_groups
-        k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
-        k_odd = k_even + 1
+    k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
+    k_odd = k_even + 1
 
-        ge = tl.load(gu_ptr + base_in + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
-        go = tl.load(gu_ptr + base_in + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
-        ue = tl.load(gu_ptr + base_in + W + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
-        uo = tl.load(gu_ptr + base_in + W + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
+    ge = tl.load(gu_ptr + base_in + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
+    go = tl.load(gu_ptr + base_in + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
+    ue = tl.load(gu_ptr + base_in + W + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
+    uo = tl.load(gu_ptr + base_in + W + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
 
-        amax_g = tl.maximum(tl.max(tl.abs(ge), axis=1), tl.max(tl.abs(go), axis=1))
-        exp_g = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_g / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
-        inv_sg = ((254 - exp_g) << 23).to(tl.float32, bitcast=True)
-        pk_g = _encode_e2m1_nibble(ge * inv_sg[:, None]) | (_encode_e2m1_nibble(go * inv_sg[:, None]) << 4)
+    amax_g = tl.maximum(tl.max(tl.abs(ge), axis=1), tl.max(tl.abs(go), axis=1))
+    exp_g = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_g / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
+    inv_sg = ((254 - exp_g) << 23).to(tl.float32, bitcast=True)
+    pk_g = _encode_e2m1_nibble(ge * inv_sg[:, None]) | (_encode_e2m1_nibble(go * inv_sg[:, None]) << 4)
 
-        amax_u = tl.maximum(tl.max(tl.abs(ue), axis=1), tl.max(tl.abs(uo), axis=1))
-        exp_u = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_u / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
-        inv_su = ((254 - exp_u) << 23).to(tl.float32, bitcast=True)
-        pk_u = _encode_e2m1_nibble(ue * inv_su[:, None]) | (_encode_e2m1_nibble(uo * inv_su[:, None]) << 4)
+    amax_u = tl.maximum(tl.max(tl.abs(ue), axis=1), tl.max(tl.abs(uo), axis=1))
+    exp_u = tl.clamp(tl.math.ceil(tl.math.log2(tl.maximum(amax_u / 6.0, 1e-30))) + 127.0, 1.0, 254.0).to(tl.int32)
+    inv_su = ((254 - exp_u) << 23).to(tl.float32, bitcast=True)
+    pk_u = _encode_e2m1_nibble(ue * inv_su[:, None]) | (_encode_e2m1_nibble(uo * inv_su[:, None]) << 4)
 
-        out_k = offs_b[:, None] * 16 + pair_idx[None, :]
-        tl.store(gu_q_ptr + base_q + out_k, pk_g, mask=b_mask[:, None])
-        tl.store(gu_q_ptr + base_q + (W // 2) + out_k, pk_u, mask=b_mask[:, None])
-        tl.store(gu_s_ptr + base_s + offs_b, exp_g.to(tl.uint8), mask=b_mask)
-        tl.store(gu_s_ptr + base_s + w_groups + offs_b, exp_u.to(tl.uint8), mask=b_mask)
+    out_k = offs_b[:, None] * 16 + pair_idx[None, :]
+    tl.store(gu_q_ptr + base_q + out_k, pk_g, mask=b_mask[:, None])
+    tl.store(gu_q_ptr + base_q + (W // 2) + out_k, pk_u, mask=b_mask[:, None])
+    tl.store(gu_s_ptr + base_s + offs_b, exp_g.to(tl.uint8), mask=b_mask)
+    tl.store(gu_s_ptr + base_s + w_groups + offs_b, exp_u.to(tl.uint8), mask=b_mask)
 
-        ye = (tanh(ge * inv_gate) * gate_cap * tl.div_rn(1.0, 1.0 + exp(-ge))) * (tanh(ue * inv_up) * up_cap)
-        yo = (tanh(go * inv_gate) * gate_cap * tl.div_rn(1.0, 1.0 + exp(-go))) * (tanh(uo * inv_up) * up_cap)
-        y_amax = tl.maximum(
-            y_amax,
-            tl.maximum(
-                tl.max(tl.where(b_mask[:, None], tl.abs(ye), 0.0)),
-                tl.max(tl.where(b_mask[:, None], tl.abs(yo), 0.0)),
-            ),
-        )
-
+    ye = (tanh(ge * inv_gate) * gate_cap * tl.div_rn(1.0, 1.0 + exp(-ge))) * (tanh(ue * inv_up) * up_cap)
+    yo = (tanh(go * inv_gate) * gate_cap * tl.div_rn(1.0, 1.0 + exp(-go))) * (tanh(uo * inv_up) * up_cap)
+    y_amax = tl.maximum(
+        tl.max(tl.where(b_mask[:, None], tl.abs(ye), 0.0)),
+        tl.max(tl.where(b_mask[:, None], tl.abs(yo), 0.0)),
+    )
     y_scale = tl.maximum(y_amax / 448.0, 1e-12)
     inv_ys = 1.0 / y_scale
     tl.store(out_s_ptr + row, y_scale)
-
-    # Pass 2: store FP8 SwiGLU output (gu_ptr is L1-hot)
-    for g0 in range(0, w_groups, G_CHUNK):
-        offs_b = g0 + tl.arange(0, G_CHUNK)
-        b_mask = offs_b < w_groups
-        k_even = offs_b[:, None] * 32 + pair_idx[None, :] * 2
-        k_odd = k_even + 1
-        ge = tl.load(gu_ptr + base_in + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
-        go = tl.load(gu_ptr + base_in + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
-        ue = tl.load(gu_ptr + base_in + W + k_even, mask=b_mask[:, None], other=0.0).to(tl.float32)
-        uo = tl.load(gu_ptr + base_in + W + k_odd, mask=b_mask[:, None], other=0.0).to(tl.float32)
-        ye = (tanh(ge * inv_gate) * gate_cap * tl.div_rn(1.0, 1.0 + exp(-ge))) * (tanh(ue * inv_up) * up_cap)
-        yo = (tanh(go * inv_gate) * gate_cap * tl.div_rn(1.0, 1.0 + exp(-go))) * (tanh(uo * inv_up) * up_cap)
-        tl.store(out_q_ptr + row * W + k_even, tl.clamp(ye * inv_ys, -448.0, 448.0).to(out_q_ptr.dtype.element_ty), mask=b_mask[:, None])
-        tl.store(out_q_ptr + row * W + k_odd, tl.clamp(yo * inv_ys, -448.0, 448.0).to(out_q_ptr.dtype.element_ty), mask=b_mask[:, None])
+    tl.store(out_q_ptr + row * W + k_even, tl.clamp(ye * inv_ys, -448.0, 448.0).to(out_q_ptr.dtype.element_ty), mask=b_mask[:, None])
+    tl.store(out_q_ptr + row * W + k_odd, tl.clamp(yo * inv_ys, -448.0, 448.0).to(out_q_ptr.dtype.element_ty), mask=b_mask[:, None])
 
 
 @triton.jit
@@ -536,6 +516,7 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
         if use_mxfp4_bwd:
             gu_q = torch.empty((n_sorted, W), device=tokens.device, dtype=torch.uint8)
             gu_s = torch.empty((n_sorted, (2 * W) // 32), device=tokens.device, dtype=torch.uint8)
+            bg = triton.next_power_of_2(W // 32)
             _swiglu_quant_fp8_fwd_save_mxfp4_kernel[(n_sorted,)](
                 gate_up,
                 gu_q,
@@ -547,7 +528,7 @@ class _FusedFP8InklingMoE(torch.autograd.Function):
                 up_cap=caps[1],
                 inv_gate=1.0 / caps[0],
                 inv_up=1.0 / caps[1],
-                G_CHUNK=8,
+                BLOCK_G=bg,
                 num_warps=4,
             )
         else:
