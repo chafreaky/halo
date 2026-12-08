@@ -1,0 +1,33 @@
+{
+  "batch_digests": {
+    "pass": true,
+    "problems": []
+  },
+  "order": {
+    "pass": true,
+    "repeats": {}
+  },
+  "data": {
+    "pass": true,
+    "repeats": {}
+  },
+  "finite_loss": {
+    "pass": true,
+    "problems": []
+  },
+  "step1_loss": {
+    "head": [
+      1.3982884883880615
+    ],
+    "band": [
+      1.3896569752693175,
+      1.4177308535575868
+    ],
+    "outside": [],
+    "pass": true
+  },
+  "loss_band": {
+    "pass": true,
+    "outside": []
+  }
+}

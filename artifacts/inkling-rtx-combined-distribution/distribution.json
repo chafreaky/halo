@@ -1,0 +1,162 @@
+{
+  "classification": "One 25-step candidate recording per shape compared to the median of three archived stock runs on the same GPU model; separate app allocations. No official verdict.",
+  "points": {
+    "1024x1": {
+      "stock_rate": 1114.852933589337,
+      "candidate_rate": 1270.1478368908515,
+      "ratio": 1.1392963131034093,
+      "peak_gib": 65.49517822265625,
+      "output_gate_active": true,
+      "head_epilogue_active": true,
+      "retained_counts": [
+        [
+          "48",
+          "48"
+        ]
+      ],
+      "stock_checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite_loss": true,
+        "step1_loss": true,
+        "loss_band": true
+      }
+    },
+    "1024x8": {
+      "stock_rate": 1591.4301569659406,
+      "candidate_rate": 3447.3927182930297,
+      "ratio": 2.1662230687305053,
+      "peak_gib": 78.63925647735596,
+      "output_gate_active": true,
+      "head_epilogue_active": true,
+      "retained_counts": [
+        [
+          "11",
+          "48"
+        ]
+      ],
+      "stock_checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite_loss": true,
+        "step1_loss": true,
+        "loss_band": true
+      }
+    },
+    "2048x1": {
+      "stock_rate": 1603.983690672967,
+      "candidate_rate": 2800.201949033243,
+      "ratio": 1.7457795645405791,
+      "peak_gib": 80.48430156707764,
+      "output_gate_active": true,
+      "head_epilogue_active": true,
+      "retained_counts": [
+        [
+          "26",
+          "48"
+        ]
+      ],
+      "stock_checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite_loss": true,
+        "step1_loss": true,
+        "loss_band": true
+      }
+    },
+    "2048x5": {
+      "stock_rate": 1602.4810509520764,
+      "candidate_rate": 3162.578602245053,
+      "ratio": 1.97355132553117,
+      "peak_gib": 76.42898941040039,
+      "output_gate_active": true,
+      "head_epilogue_active": true,
+      "retained_counts": [
+        [
+          "7",
+          "48"
+        ]
+      ],
+      "stock_checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite_loss": true,
+        "step1_loss": true,
+        "loss_band": true
+      }
+    },
+    "4096x1": {
+      "stock_rate": 1687.0578577991548,
+      "candidate_rate": 3305.1885461572033,
+      "ratio": 1.959143565158444,
+      "peak_gib": 79.43431186676025,
+      "output_gate_active": true,
+      "head_epilogue_active": true,
+      "retained_counts": [
+        [
+          "23",
+          "48"
+        ]
+      ],
+      "stock_checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite_loss": true,
+        "step1_loss": true,
+        "loss_band": true
+      }
+    },
+    "4096x2": {
+      "stock_rate": 1673.5398960240466,
+      "candidate_rate": 3177.028776448073,
+      "ratio": 1.8983884304138654,
+      "peak_gib": 76.94552326202393,
+      "output_gate_active": true,
+      "head_epilogue_active": true,
+      "retained_counts": [
+        [
+          "10",
+          "48"
+        ]
+      ],
+      "stock_checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite_loss": true,
+        "step1_loss": true,
+        "loss_band": true
+      }
+    },
+    "8192x1": {
+      "stock_rate": 1660.6359703274443,
+      "candidate_rate": 3136.306738072521,
+      "ratio": 1.8886178513007303,
+      "peak_gib": 76.94567584991455,
+      "output_gate_active": true,
+      "head_epilogue_active": true,
+      "retained_counts": [
+        [
+          "10",
+          "48"
+        ]
+      ],
+      "stock_checks": {
+        "batch_digests": true,
+        "order": true,
+        "data": true,
+        "finite_loss": true,
+        "step1_loss": true,
+        "loss_band": true
+      }
+    }
+  },
+  "candidate_geomean": 2778.0785360978107,
+  "stock_geomean": 1548.8362352070947,
+  "ratio_geomean": 1.7936554381595768
+}
