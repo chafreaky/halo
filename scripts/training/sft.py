@@ -62,6 +62,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import inkling_retained_layers
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -512,6 +513,36 @@ def main():
         packed_rows=_packs_rows(sft_config, metadata),
         multimodal_rows=is_vlm,
     )
+    retained = None
+    if (
+        inkling_retained_layers()
+        and not is_vlm
+        and not token_run
+        and model_config.use_peft
+        and args.gradient_checkpointing_plan == "off"
+        and args.moe_balancing == "none"
+        and not args.enable_torch_profiler
+        and not args.gates_mtp_acceptance
+        and not args.tree_packing
+        and sft_config.gradient_checkpointing
+        and sft_config.gradient_accumulation_steps == 1
+        and sft_config.gradient_checkpointing_kwargs == {"use_reentrant": True}
+        and all(
+            size == 1
+            for size in (
+                parallelism_config.ep_size,
+                parallelism_config.cp_size,
+                parallelism_config.tp_size,
+                parallelism_config.expert_tp_size,
+                parallelism_config.pp_size,
+            )
+        )
+    ):
+        # This opt-in depends on the Inkling model and the CUDA expert implementation.
+        from halo.callbacks.inkling2_retained_layers import InklingRetainedLayersCallback  # noqa: PLC0415
+
+        retained = InklingRetainedLayersCallback(reset_peaks=not args.enable_efficiency_metrics)
+        callbacks.append(retained)
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))
     if args.gates_mtp_acceptance:
@@ -534,7 +565,11 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
-    run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
+    try:
+        run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
+    finally:
+        if retained is not None:
+            retained.close()
 
 
 if __name__ == "__main__":
