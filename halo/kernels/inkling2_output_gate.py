@@ -9,29 +9,31 @@ import torch
 import triton
 import triton.language as tl
 
+from triton.language.extra import libdevice
+
 from halo.env import env_flag
 
-FUSE_OUTPUT_GATE = env_flag("HALO_INKLING_OUTPUT_GATE")
+FUSE_OUTPUT_GATE = env_flag("HALO_INKLING_OUTPUT_GATE", True)
 
 
 @triton.jit(do_not_specialize=["n"])
-def _output_gate_forward(logits, attention, sigmoid_table, output, n, BLOCK: tl.constexpr):
+def _output_gate_forward(logits, attention, sigmoid_table, output, gate_q_ptr, n, BLOCK: tl.constexpr):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = index < n
     bits = tl.load(logits + index, mask, other=0.0).to(tl.uint16, bitcast=True)
     gate = tl.load(sigmoid_table + bits.to(tl.int32)).to(tl.float32)
     value = tl.load(attention + index, mask, other=0.0).to(tl.float32)
     tl.store(output + index, (value * gate).to(output.dtype.element_ty), mask)
+    tl.store(gate_q_ptr + index, libdevice.rint(gate * 255.0).to(tl.uint8), mask)
 
 
 @triton.jit(do_not_specialize=["n"])
 def _output_gate_backward(
-    logits, attention, sigmoid_table, grad_output, grad_logits, grad_attention, n, BLOCK: tl.constexpr
+    gate_q_ptr, attention, grad_output, grad_logits, grad_attention, n, BLOCK: tl.constexpr
 ):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = index < n
-    bits = tl.load(logits + index, mask, other=0.0).to(tl.uint16, bitcast=True)
-    gate = tl.load(sigmoid_table + bits.to(tl.int32)).to(tl.float32)
+    gate = tl.load(gate_q_ptr + index, mask, other=0).to(tl.float32) * (1.0 / 255.0)
     value = tl.load(attention + index, mask, other=0.0).to(tl.float32)
     grad = tl.load(grad_output + index, mask, other=0.0).to(tl.float32)
     sigmoid_grad = ((grad * value) * (1.0 - gate)) * gate
@@ -49,33 +51,33 @@ class _OutputGate(torch.autograd.Function):
     def forward(ctx, attention: torch.Tensor, logits: torch.Tensor, sigmoid_table: torch.Tensor) -> torch.Tensor:
         _report_gate_shape(tuple(attention.shape))
         output = torch.empty_like(attention)
-        _output_gate_forward[(triton.cdiv(attention.numel(), 256),)](
-            logits, attention, sigmoid_table, output, attention.numel(), BLOCK=256, enable_fp_fusion=False
+        gate_q = torch.empty(logits.shape, device=logits.device, dtype=torch.uint8)
+        _output_gate_forward[(triton.cdiv(attention.numel(), 1024),)](
+            logits, attention, sigmoid_table, output, gate_q, attention.numel(), BLOCK=1024, enable_fp_fusion=False
         )
-        ctx.save_for_backward(attention, logits)
-        ctx.sigmoid_table = sigmoid_table
+        ctx.save_for_backward(attention, gate_q)
+        ctx.logits_dtype = logits.dtype
         return output
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        attention, logits = ctx.saved_tensors
+        attention, gate_q = ctx.saved_tensors
         if torch.is_grad_enabled():
-            gate = torch.sigmoid(logits.float())
+            gate = gate_q.float() * (1.0 / 255.0)
             grad = grad_output.float()
             sigmoid_grad = ((grad * attention.float()) * (1.0 - gate)) * gate
-            return (grad * gate).to(attention.dtype), sigmoid_grad.to(logits.dtype), None
+            return (grad * gate).to(attention.dtype), sigmoid_grad.to(ctx.logits_dtype), None
 
         grad_attention = torch.empty_like(attention)
-        grad_logits = torch.empty_like(logits)
-        _output_gate_backward[(triton.cdiv(attention.numel(), 256),)](
-            logits,
+        grad_logits = torch.empty(gate_q.shape, device=gate_q.device, dtype=ctx.logits_dtype)
+        _output_gate_backward[(triton.cdiv(attention.numel(), 1024),)](
+            gate_q,
             attention,
-            ctx.sigmoid_table,
             grad_output.contiguous(),
             grad_logits,
             grad_attention,
             attention.numel(),
-            BLOCK=256,
+            BLOCK=1024,
             enable_fp_fusion=False,
         )
         return grad_attention, grad_logits, None
