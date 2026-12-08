@@ -1,0 +1,1756 @@
+{
+  "reference": "rtx-stock-d1828363-01/official/1024x1/base-1",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "compute_capability": [
+    12,
+    0
+  ],
+  "torch": "2.11.0+cu130",
+  "triton": "3.6.0",
+  "official_sm120_tensor_cap": 1,
+  "forced_multi_tensor_cap": 256,
+  "trainable_parameter_tensors": 240,
+  "trainable_parameter_numel": 7716864,
+  "shapes": [
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.0.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.1.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.2.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.3.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.4.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.5.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.6.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.7.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.8.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.9.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.10.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.11.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.12.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.13.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.14.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.15.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.16.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.17.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.18.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.19.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.20.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.21.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.22.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.q_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.q_proj.linear.lora_B.default.weight",
+      "shape": [
+        3072,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.k_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.k_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.v_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.v_proj.linear.lora_B.default.weight",
+      "shape": [
+        1024,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.o_proj.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        3072
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.o_proj.linear.lora_B.default.weight",
+      "shape": [
+        2304,
+        16
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.relative_position_bias.linear.lora_A.default.weight",
+      "shape": [
+        16,
+        2304
+      ]
+    },
+    {
+      "name": "base_model.model.model.language_model.layers.23.self_attn.relative_position_bias.linear.lora_B.default.weight",
+      "shape": [
+        384,
+        16
+      ]
+    }
+  ],
+  "cuda_launch_blocking": "unset",
+  "parity": {
+    "bitwise_weights_and_moments": true,
+    "steps_checked": 2
+  },
+  "kernel_launches_per_step": {
+    "official_one_tensor": 240,
+    "forced_multi_tensor": 1
+  },
+  "warmup_steps": 10,
+  "steps_per_repeat": 30,
+  "repeats": 3,
+  "timing": {
+    "official_one_tensor": {
+      "wall_ms_per_step_median": 10.967731600000027,
+      "stream_ms_per_step_median": 10.967518107096355,
+      "host_enqueue_ms_per_step_median": 10.965668533333428,
+      "wall_ms_per_step_repeats": [
+        10.967731600000027,
+        10.759932999999933,
+        11.103765233333244
+      ],
+      "stream_ms_per_step_repeats": [
+        10.967518107096355,
+        10.75981953938802,
+        11.103538004557292
+      ],
+      "host_enqueue_ms_per_step_repeats": [
+        10.965668533333428,
+        10.758656133333252,
+        11.101684166666578
+      ]
+    },
+    "forced_multi_tensor": {
+      "wall_ms_per_step_median": 1.4914962666667957,
+      "stream_ms_per_step_median": 1.4913098653157553,
+      "host_enqueue_ms_per_step_median": 1.4896709000000878,
+      "wall_ms_per_step_repeats": [
+        1.4914962666667957,
+        1.4712957999999314,
+        1.5135541666668455
+      ],
+      "stream_ms_per_step_repeats": [
+        1.4913098653157553,
+        1.4711135864257812,
+        1.513595708211263
+      ],
+      "host_enqueue_ms_per_step_repeats": [
+        1.4896709000000878,
+        1.4694917999998818,
+        1.5116783999999939
+      ]
+    }
+  },
+  "notes": [
+    "Kernel-launch counts are gathered in a separate instrumented step, never in the timed loops.",
+    "CUDA-event time includes queued copies and stream gaps; synchronized wall time includes host table construction, pinning, dispatch, and device completion.",
+    "Profiler traces are intentionally excluded from the primary timings due to launch instrumentation overhead.",
+    "All trainable shapes match the official model view; each LoRA tensor is contiguous BF16 with a populated BF16 gradient."
+  ]
+}
