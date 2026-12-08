@@ -633,29 +633,30 @@ def _short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        from halo.kernels.inkling2_short_conv import FUSE_SHORT_CONV, fused_short_conv  # noqa: PLC0415
+
         positions = getattr(self, "document_positions", None) if cache is None else None
         if (
-            positions is not None
-            and positions.is_cuda
-            and positions.dim() == 2
-            and positions.shape[0] == 1
-            and hidden_states.shape[0] == 1
-            and torch.cuda.is_current_stream_capturing()
+            FUSE_SHORT_CONV
+            and cache is None
+            and (conv_mask is None or (conv_mask.is_cuda and conv_mask.ndim == 2 and conv_mask.shape == hidden_states.shape[:2]))
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 3
+            and not self.conv1d.weight.requires_grad
+            and (self.conv1d.bias is None or not self.conv1d.bias.requires_grad)
+            and not torch._C._are_functorch_transforms_active()
         ):
-            input_dtype = hidden_states.dtype
-            residual = hidden_states.float()
-            context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
-            weight = self.conv1d.weight.squeeze(1)
-            out = inkling2_modeling.causal_conv1d_fn(context, weight, self.conv1d.bias)
-            pos = positions[0]
-            index = torch.arange(pos.shape[0], device=pos.device)
-            for lag in range(1, self.conv_kernel_size):
-                cross = (pos < lag) & (index >= lag)
-                shifted = F.pad(context[:, :, :-lag], (lag, 0))
-                leaked = weight[:, self.conv_kernel_size - 1 - lag].view(1, -1, 1) * shifted
-                out = torch.where(cross.view(1, 1, -1), out - leaked.to(out.dtype), out)
-            out = (out.transpose(1, 2) + residual) / math.sqrt(self.conv_kernel_size + 1)
-            return out.to(input_dtype)
+            pos = (
+                positions
+                if (
+                    positions is not None
+                    and positions.is_cuda
+                    and positions.ndim == 2
+                    and positions.shape[:2] == hidden_states.shape[:2]
+                )
+                else None
+            )
+            return fused_short_conv(hidden_states, self.conv1d.weight.squeeze(1), self.conv1d.bias, pos, conv_mask)
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -688,17 +689,35 @@ def _dynamic_short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        from halo.kernels.inkling2_short_conv import FUSE_SHORT_CONV, fused_dynamic_short_conv  # noqa: PLC0415
+
         positions = getattr(self, "document_positions", None) if cache is None else None
-        capturing_packed = (
-            positions is not None
-            and positions.is_cuda
-            and positions.dim() == 2
-            and positions.shape[0] == 1
-            and hidden_states.shape[0] == 1
-            and torch.cuda.is_current_stream_capturing()
-        )
-        taps = () if (cache is not None or capturing_packed) else _layer_crossing_taps(self, hidden_states)
-        if not taps and not capturing_packed:
+        if (
+            FUSE_SHORT_CONV
+            and cache is None
+            and (conv_mask is None or (conv_mask.is_cuda and conv_mask.ndim == 2 and conv_mask.shape == hidden_states.shape[:2]))
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 3
+            and not self.static_weight.requires_grad
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            pos = (
+                positions
+                if (
+                    positions is not None
+                    and positions.is_cuda
+                    and positions.ndim == 2
+                    and positions.shape[:2] == hidden_states.shape[:2]
+                )
+                else None
+            )
+            batch_size, seq_len, _ = hidden_states.shape
+            dynamic_weights = self.weight_proj(dynamic_input).view(
+                batch_size, seq_len, self.num_heads, self.conv_kernel_size
+            )
+            return fused_dynamic_short_conv(hidden_states, dynamic_weights, self.static_weight, pos, conv_mask)
+        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if not taps:
             return upstream(
                 self,
                 hidden_states,
