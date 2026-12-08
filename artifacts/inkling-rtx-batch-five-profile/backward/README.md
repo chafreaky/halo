@@ -11,3 +11,11 @@ The staged gate-pair backward ran 96 times and used 18.45 ms in copy kernels. It
 Two fresh processes ran sequentially on the same GPU, using the same candidate, official 25-step recorder and 2,048-token batch-five workload. The existing gate backward ran first. It measured 3,155.8 tokens/s and a median steady step of 3,243.3 ms. Splitting first and casting each half to contiguous FP32 measured 3,174.4 tokens/s and 3,227.9 ms. Both reached a peak allocation of 76.43 GiB and reused seven of 48 decoder invocations.
 
 Both invoked the measured gate backward 2,400 times, matched all 25 recorded losses and gradient norms, and passed seven checks against the archived stock controls, including parameter updates. The paired throughput gain was 0.59%. This was one ordered comparison at one shape. The separate candidate branch preserves the operation for future combined testing.
+
+## Headroom for a 10% throughput gain
+
+At 2,048 tokens and batch five the fastest paired candidate measured 3,174.4 tokens/s. A 10% improvement requires 3,492 tokens/s, or approximately 293 ms off a 3,228 ms step. The 36.4 ms attention layout copy is too small to clear that target alone.
+
+In the saved BF16 control trace, all 48 decoder checkpoint backward ranges were present. Forty-one launched an expert forward before the first nested gradient node on the same CPU thread; the remaining seven agree with the logged activation reuse. The kernels launched in those 41 intervals summed to 730.7 ms. They include 176.2 ms of grouped expert GEMMs and 90.0 ms in the main FlexAttention forward kernel. The ranking therefore identifies repeated decoder work across operations as one opportunity with sufficient aggregate time. It must recover roughly 40% of that measured pool net of additional storage, transfers and bookkeeping to reach the target at batch five. Even eliminating the 14 most expensive intervals entirely would save at most 290.6 ms of their summed device work.
+
+The trace uses the training-equivalent BF16 control; the newer gate change affects backward gradient layout. Summed kernel duration is a screening estimate. Only uninstrumented paired training on the candidate can establish the speedup.
