@@ -1,0 +1,21 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "graph-region-screen",
+  "gate_staging": true,
+  "block_residual": "1",
+  "fused_output_gate": true,
+  "fused_head_epilogue": true,
+  "gate_norm_pair": "0",
+  "l2_clip": "0",
+  "retained_layers": "1",
+  "base_commit": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "daaaed013a2a80bf3fa4460c2c01b4a00d65e369",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "8a76bc2b8508897c3ab4e2a8063a8cea5e8d7e0aa9be1eb26ee2596fa7e1e9ef",
+  "candidate_bundle_bytes": 7792185,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "classification": "one grouped expert layer on two real training batches"
+}
