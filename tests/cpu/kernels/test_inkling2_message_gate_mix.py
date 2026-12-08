@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels.gated_residual import inkling2_message_gate_mix
+from halo.kernels.gated_residual import _message_gate_layout, inkling2_message_gate_mix
 
 
 @pytest.mark.parametrize("shape", [(1, 1, 2304), (2, 7, 48)])
@@ -39,3 +39,20 @@ def test_cpu_fallback_accepts_non_contiguous_tensors():
     torch.testing.assert_close(result, expected, rtol=0.0, atol=0.0)
     grads = torch.autograd.grad(result.sum(), base)
     assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)
+
+
+@pytest.mark.parametrize("batch", [1, 8])
+def test_decoder_unbind_layout_is_supported_without_contiguous_copies(batch):
+    sequence, hidden_size = 17, 2304
+    hidden_source = torch.randn(batch, sequence, 3, hidden_size)
+    message_source = torch.randn(batch, sequence, 4, hidden_size)
+    hidden = hidden_source.unbind(-2)
+    messages = message_source.unbind(-2)
+    logits = tuple(torch.randn(batch, sequence, hidden_size) for _ in range(2))
+    for value in (*hidden, *messages):
+        assert value.stride(-1) == 1 and not value.is_contiguous()
+        assert _message_gate_layout(value) is not None
+    for value in logits:
+        assert value.is_contiguous() and _message_gate_layout(value) is not None
+    assert _message_gate_layout(hidden[0]) == (3 * hidden_size, sequence * 3 * hidden_size, sequence)
+    assert _message_gate_layout(messages[0]) == (4 * hidden_size, sequence * 4 * hidden_size, sequence)

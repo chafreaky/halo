@@ -40,6 +40,53 @@ def _compare_shape(length: int, batch: int) -> None:
     torch.cuda.empty_cache()
 
 
+
+def _compare_unbound_layout(batch: int) -> None:
+    sequence, hidden_size = 17, HIDDEN
+    shape = (batch, sequence, hidden_size)
+    generator = torch.Generator(device="cuda").manual_seed(3100 + batch)
+    hidden_source = torch.randn(batch, sequence, 3, hidden_size, device="cuda", generator=generator, requires_grad=True)
+    message_source = torch.randn(batch, sequence, 4, hidden_size, device="cuda", generator=generator, requires_grad=True)
+    hidden = hidden_source.unbind(-2)
+    messages = message_source.unbind(-2)
+    forget_logits = tuple(torch.randn(shape, device="cuda", generator=generator, requires_grad=True) for _ in range(3))
+    gain_logits = tuple(torch.randn(shape, device="cuda", generator=generator, requires_grad=True) for _ in range(3))
+    cotangents = tuple(torch.randn(shape, device="cuda", generator=generator) for _ in range(3))
+    assert all(value.stride(-1) == 1 and not value.is_contiguous() for value in (*hidden, *messages))
+    assert all(value.is_contiguous() for value in (*forget_logits, *gain_logits, *cotangents))
+
+    inputs = (hidden_source, message_source, *forget_logits, *gain_logits)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profiler:
+        outputs = tuple(
+            inkling2_message_gate_mix(hidden[index], messages[index], forget_logits[index], gain_logits[index])
+            for index in range(3)
+        )
+        actual_grads = torch.autograd.grad(outputs, inputs, cotangents)
+        torch.cuda.synchronize()
+    with tempfile.TemporaryDirectory(prefix="inkling2-message-gate-unbind-") as temporary:
+        trace = Path(temporary) / "trace.json"
+        profiler.export_chrome_trace(str(trace))
+        events = json.loads(trace.read_text())["traceEvents"]
+    kernels = Counter(event["name"] for event in events if event.get("cat") == "kernel")
+    forward = sum(count for name, count in kernels.items() if "inkling2_message_gate_mix_fwd_kernel" in name)
+    backward = sum(count for name, count in kernels.items() if "inkling2_message_gate_mix_bwd_kernel" in name)
+    assert (forward, backward) == (3, 3), kernels
+
+    expected_hidden = hidden_source.detach().clone().requires_grad_()
+    expected_messages = message_source.detach().clone().requires_grad_()
+    expected_forget = tuple(value.detach().clone().requires_grad_() for value in forget_logits)
+    expected_gain = tuple(value.detach().clone().requires_grad_() for value in gain_logits)
+    expected_outputs = tuple(
+        _reference((expected_hidden.unbind(-2)[index], expected_messages.unbind(-2)[index], expected_forget[index], expected_gain[index]))
+        for index in range(3)
+    )
+    expected_inputs = (expected_hidden, expected_messages, *expected_forget, *expected_gain)
+    expected_grads = torch.autograd.grad(expected_outputs, expected_inputs, cotangents)
+    for actual, expected in zip(outputs, expected_outputs, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
+    for actual, expected in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=3e-6, atol=3e-6)
+
 def _profile_one_pair() -> Counter[str]:
     shape = (1, 2048, HIDDEN)
     values = tuple(torch.randn(shape, device="cuda", requires_grad=True) for _ in range(4))
@@ -70,6 +117,8 @@ def run(ctx) -> dict:
     warm_inkling2_message_gate_mix(ctx.device)
     for length, batch in PACKED_SHAPES:
         record_check(checks, f"packed[{length}x{batch}]", lambda: _compare_shape(length, batch))
+    for batch in (1, 8):
+        record_check(checks, f"decoder_unbind_layout[{batch}]", lambda: _compare_unbound_layout(batch))
     record_check(checks, "higher_order_eager_backward", _higher_order_gradients)
     kernels = _profile_one_pair()
     forward = {name: count for name, count in kernels.items() if "inkling2_message_gate_mix_fwd_kernel" in name}
