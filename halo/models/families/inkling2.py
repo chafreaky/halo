@@ -17,6 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.gated_residual import inkling2_message_gate_mix, warm_inkling2_message_gate_mix
+from halo.kernels.grouped_mm_fp8_sm120 import quantize_frozen_inkling_experts_fp8
 from halo.kernels.inkling2_block_residual import fused_block_attention_residual, fused_message_attention_residual
 from halo.kernels.inkling2_flash_rel_attn import FUSE_FLASH_REL_ATTN, LowRankRelativeBias
 from halo.kernels.inkling2_l2_clip import fused_l2_clip
@@ -783,6 +784,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(quantize_frozen_inkling_experts_fp8)
     register_kernel_warmup(_warm_expert_activation)
     register_kernel_warmup(_warm_unweighted_rms_norm)
     register_kernel_warmup(_warm_inkling2_message_gate)

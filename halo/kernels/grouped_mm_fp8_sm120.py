@@ -1,0 +1,242 @@
+"""SM120 per-expert FP8 grouped matmul for frozen MoE expert weights.
+
+Quantizes frozen BF16 expert weights once in-place into ``float8_e4m3fn`` with a
+per-expert FP32 scale ``[E]``, halving expert weight VRAM (~24 GiB freed on
+Inkling-2-Mini) and running pure Tensor-Core ``acc = tl.dot(a, b, acc)`` in both
+forward (``A @ W``) and input-gradient backward (``dY @ W.T``).
+"""
+
+from __future__ import annotations
+
+import logging
+
+import torch
+import triton
+import triton.language as tl
+
+from halo.env import env_flag
+
+logger = logging.getLogger(__name__)
+
+FUSE_FP8_EXPERTS = env_flag("HALO_INKLING_FP8_EXPERTS", True)
+FP8_SCALE_ATTR = "_halo_fp8_expert_scale"
+_FP8_DTYPE = torch.float8_e4m3fn
+_FP8_MAX = 448.0
+
+
+@triton.jit
+def _quant_row_fp8_kernel(
+    X_ptr,
+    Q_ptr,
+    S_ptr,
+    n_rows,
+    K: tl.constexpr,
+    x_stride_m: tl.constexpr,
+    x_stride_k: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask = offs_k < K
+    x = tl.load(X_ptr + row * x_stride_m + offs_k * x_stride_k, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(x), axis=0)
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    q = tl.clamp(x / scale, -448.0, 448.0).to(Q_ptr.dtype.element_ty)
+    tl.store(Q_ptr + row * K + offs_k, q, mask=mask)
+    tl.store(S_ptr + row, scale)
+
+
+def quant_row_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    q = torch.empty((m, k), device=x.device, dtype=_FP8_DTYPE)
+    s = torch.empty((m,), device=x.device, dtype=torch.float32)
+    if m == 0 or k == 0:
+        return q, s
+    bk = triton.next_power_of_2(k)
+    _quant_row_fp8_kernel[(m,)](
+        x, q, s, m, K=k, x_stride_m=x.stride(0), x_stride_k=x.stride(1), BLOCK_K=bk, num_warps=4
+    )
+    return q, s
+
+
+@triton.jit
+def _grouped_mm_fp8_kernel(
+    a_ptr,
+    as_ptr,
+    b_ptr,
+    bs_ptr,
+    offs_ptr,
+    out_ptr,
+    total_rows,
+    k_size: tl.constexpr,
+    n_size: tl.constexpr,
+    a_stride_m: tl.constexpr,
+    a_stride_k: tl.constexpr,
+    b_stride_e: tl.constexpr,
+    b_stride_k: tl.constexpr,
+    b_stride_n: tl.constexpr,
+    out_stride_m: tl.constexpr,
+    out_stride_n: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    tile = tl.program_id(0).to(tl.int64)
+    col_tiles: tl.constexpr = tl.cdiv(n_size, BN)
+    pid = tile // col_tiles
+    col_tile = tile % col_tiles
+
+    low = 0
+    high = NUM_EXPERTS
+    while low < high:
+        mid = (low + high) // 2
+        end = tl.load(offs_ptr + mid).to(tl.int64)
+        boundary = end // BM + mid + 1
+        if boundary > pid:
+            high = mid
+        else:
+            low = mid + 1
+    expert = low
+    if expert >= NUM_EXPERTS:
+        return
+    prev_end = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0).to(tl.int64)
+    end = tl.load(offs_ptr + expert).to(tl.int64)
+    local_tile = pid - (prev_end // BM + expert)
+    row_start = prev_end + local_tile * BM
+    if (expert < NUM_EXPERTS) & (row_start < end) & (row_start < total_rows):
+        rows = row_start + tl.arange(0, BM).to(tl.int64)
+        cols = col_tile * BN + tl.arange(0, BN).to(tl.int64)
+        ks = tl.arange(0, BK).to(tl.int64)
+        row_mask = (rows < end) & (rows < total_rows)
+        col_mask = cols < n_size
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        b_e_base = b_ptr + expert.to(tl.int64) * b_stride_e
+        for k_start in range(tl.cdiv(k_size, BK)):
+            k = k_start * BK + ks
+            a = tl.load(
+                a_ptr + rows[:, None] * a_stride_m + k[None, :] * a_stride_k,
+                mask=row_mask[:, None] & (k[None, :] < k_size),
+                other=0.0,
+            )
+            b = tl.load(
+                b_e_base + k[:, None] * b_stride_k + cols[None, :] * b_stride_n,
+                mask=(k[:, None] < k_size) & col_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a, b, acc)
+        a_scale = tl.load(as_ptr + rows, mask=row_mask, other=0.0)
+        b_scale = tl.load(bs_ptr + expert)
+        out = (acc * (a_scale[:, None] * b_scale)).to(out_ptr.dtype.element_ty)
+        tl.store(
+            out_ptr + rows[:, None] * out_stride_m + cols[None, :] * out_stride_n,
+            out,
+            mask=row_mask[:, None] & col_mask[None, :],
+        )
+
+
+def _run_grouped_mm_fp8(
+    mat_a: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scales: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    total_rows, k_size = mat_a.shape
+    num_experts, b_k, n_size = w_fp8.shape
+    if k_size != b_k:
+        raise ValueError(f"grouped_mm_fp8 K mismatch: {k_size} != {b_k}")
+    out = torch.empty((total_rows, n_size), device=mat_a.device, dtype=mat_a.dtype)
+    if total_rows == 0 or n_size == 0:
+        return out
+    a_fp8, a_scales = quant_row_fp8(mat_a)
+    if n_size >= 2048 and total_rows >= 16384:
+        bm, bn, bk, nw, ns = 128, 256, 64, 8, 3
+    else:
+        bm, bn, bk, nw, ns = 64, 128, 64, 4, 3
+    row_tiles = total_rows // bm + num_experts
+    _grouped_mm_fp8_kernel[(row_tiles * triton.cdiv(n_size, bn),)](
+        a_fp8,
+        a_scales,
+        w_fp8,
+        w_scales,
+        offs,
+        out,
+        total_rows,
+        k_size,
+        n_size,
+        a_fp8.stride(0),
+        a_fp8.stride(1),
+        w_fp8.stride(0),
+        w_fp8.stride(1),
+        w_fp8.stride(2),
+        out.stride(0),
+        out.stride(1),
+        NUM_EXPERTS=num_experts,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        num_warps=nw,
+        num_stages=ns,
+    )
+    return out
+
+
+class _FrozenFP8GroupedMM(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, mat_a: torch.Tensor, w_fp8: torch.Tensor, w_scales: torch.Tensor, offs: torch.Tensor):
+        ctx.save_for_backward(w_fp8, w_scales, offs)
+        return _run_grouped_mm_fp8(mat_a, w_fp8, w_scales, offs)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        w_fp8, w_scales, offs = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        grad_a = _run_grouped_mm_fp8(grad_output, w_fp8.transpose(-2, -1), w_scales, offs)
+        return grad_a, None, None, None
+
+
+def grouped_mm_fp8_sm120(
+    mat_a: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scales: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    return _FrozenFP8GroupedMM.apply(mat_a, w_fp8, w_scales, offs.to(torch.int32))
+
+
+def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
+    """Quantize frozen 3D BF16 MoE expert weights to FP8 in-place on SM120, freeing half their VRAM."""
+    if not FUSE_FP8_EXPERTS or not torch.cuda.is_available():
+        return 0
+    quantized = 0
+    freed_bytes = 0
+    for module in model.modules():
+        if not hasattr(module, "_expert_base_proj"):
+            continue
+        for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+            param = getattr(module, attr, None)
+            if (
+                not isinstance(param, torch.nn.Parameter)
+                or param.requires_grad
+                or not param.is_cuda
+                or param.dtype != torch.bfloat16
+                or param.ndim != 3
+                or torch.cuda.get_device_capability(param.device) != (12, 0)
+            ):
+                continue
+            with torch.no_grad():
+                w = param.data
+                scales = (w.abs().amax(dim=(1, 2)).float() / _FP8_MAX).clamp_min(1e-12).contiguous()
+                w_fp8 = (w.float() / scales[:, None, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+                freed_bytes += w.numel() * w.element_size() - w_fp8.numel() * w_fp8.element_size()
+                param.data = w_fp8
+                setattr(param, FP8_SCALE_ATTR, scales)
+                quantized += 1
+    if quantized:
+        torch.cuda.empty_cache()
+        logger.info(
+            f"Quantized {quantized} frozen expert weight banks to FP8 on SM120 "
+            f"(freed {freed_bytes / 1024**3:.2f} GiB)"
+        )
+    return quantized

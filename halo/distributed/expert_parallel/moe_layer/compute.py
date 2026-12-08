@@ -311,7 +311,14 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        if weight.dtype == torch.float8_e4m3fn:
+            from halo.kernels.grouped_mm_fp8_sm120 import FP8_SCALE_ATTR, grouped_mm_fp8_sm120  # noqa: PLC0415
+
+            scales = getattr(weight, FP8_SCALE_ATTR, None)
+            if scales is not None and offs is not None:
+                return grouped_mm_fp8_sm120(x.to(out_dtype), weight, scales, offs)
+        return self._grouped_mm(x, weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(
         self,
