@@ -26,7 +26,7 @@ from halo.kernels.inkling2_output_gate import (
     inkling2_loop_output_gate,
     warm_inkling2_loop_output_gate,
 )
-from halo.kernels.inkling_gate_pair import STAGE_GATE_PAIR, pack_gate_pair
+from halo.kernels.inkling_gate_pair import STAGE_GATE_PAIR, fused_norm_pack_pair, pack_gate_pair
 from halo.kernels.softcapped_swiglu import SUPPORTED_DTYPES as SWIGLU_DTYPES
 from halo.kernels.softcapped_swiglu import SoftcappedSwiGLU, warm_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -277,10 +277,23 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
-    if STAGE_GATE_PAIR:
-        gate_input = pack_gate_pair(self.norm(hidden_states), self.norm(message), self.down_proj.weight.dtype)
-    else:
-        gate_input = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1).to(self.down_proj.weight.dtype)
+    gate_input = None
+    if (
+        STAGE_GATE_PAIR
+        and type(self.norm) is inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm
+        and type(getattr(self.norm, "eps", None)) in (float, int)
+        and not _has_module_hooks(self.norm)
+    ):
+        gate_input = fused_norm_pack_pair(
+            hidden_states, message, float(self.norm.eps), self.down_proj.weight.dtype
+        )
+    if gate_input is None:
+        if STAGE_GATE_PAIR:
+            gate_input = pack_gate_pair(self.norm(hidden_states), self.norm(message), self.down_proj.weight.dtype)
+        else:
+            gate_input = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1).to(
+                self.down_proj.weight.dtype
+            )
     gate_hidden_states = self.down_proj(gate_input).float()
     if (
         _STAGE_GATE_LOGITS

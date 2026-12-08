@@ -1,4 +1,11 @@
-"""Pack the two FP32 normalized gate inputs into the down projection's BF16 input in one pass."""
+"""Fused unweighted RMSNorm + BF16 pair packing for Inkling 2 Loop's message gates.
+
+Replaces ``pack_gate_pair(self.norm(hidden), self.norm(message), bf16)`` (two FP32
+FusedRmsNorm calls + one pack kernel + two 90 MiB saved FP32 inputs) with a single
+Triton forward and a single Triton backward reading BF16 gradients directly.
+"""
+
+from __future__ import annotations
 
 import torch
 import triton
@@ -18,6 +25,76 @@ def _pack_pair_kernel(Left, Right, Out, N, Width, BLOCK: tl.constexpr):
     tl.store(Out + dst + Width, tl.load(Right + i, mask, other=0.0), mask)
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _norm_pack_pair_fwd(
+    Left_ptr,
+    Right_ptr,
+    Out_ptr,
+    InvRmsL_ptr,
+    InvRmsR_ptr,
+    rows,
+    eps,
+    WIDTH: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < WIDTH
+    base = row * WIDTH + cols
+
+    left = tl.load(Left_ptr + base, mask=mask, other=0.0).to(tl.float32)
+    right = tl.load(Right_ptr + base, mask=mask, other=0.0).to(tl.float32)
+
+    inv_l = tl.rsqrt(tl.sum(left * left, 0) / WIDTH + eps)
+    inv_r = tl.rsqrt(tl.sum(right * right, 0) / WIDTH + eps)
+
+    out_base = row * (2 * WIDTH) + cols
+    tl.store(Out_ptr + out_base, (left * inv_l).to(Out_ptr.dtype.element_ty), mask=mask)
+    tl.store(Out_ptr + out_base + WIDTH, (right * inv_r).to(Out_ptr.dtype.element_ty), mask=mask)
+    tl.store(InvRmsL_ptr + row, inv_l)
+    tl.store(InvRmsR_ptr + row, inv_r)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _norm_pack_pair_bwd(
+    Left_ptr,
+    Right_ptr,
+    InvRmsL_ptr,
+    InvRmsR_ptr,
+    GradOut_ptr,
+    GradLeft_ptr,
+    GradRight_ptr,
+    rows,
+    WIDTH: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    NEEDS_LEFT: tl.constexpr,
+    NEEDS_RIGHT: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < WIDTH
+    base = row * WIDTH + cols
+    grad_base = row * (2 * WIDTH) + cols
+
+    if NEEDS_LEFT:
+        left = tl.load(Left_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        inv_l = tl.load(InvRmsL_ptr + row)
+        dy_l = tl.load(GradOut_ptr + grad_base, mask=mask, other=0.0).to(tl.float32)
+        norm_l = left * inv_l
+        proj_l = tl.sum(dy_l * norm_l, 0) / WIDTH
+        dx_l = inv_l * (dy_l - norm_l * proj_l)
+        tl.store(GradLeft_ptr + base, dx_l, mask=mask)
+
+    if NEEDS_RIGHT:
+        right = tl.load(Right_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        inv_r = tl.load(InvRmsR_ptr + row)
+        dy_r = tl.load(GradOut_ptr + grad_base + WIDTH, mask=mask, other=0.0).to(tl.float32)
+        norm_r = right * inv_r
+        proj_r = tl.sum(dy_r * norm_r, 0) / WIDTH
+        dx_r = inv_r * (dy_r - norm_r * proj_r)
+        tl.store(GradRight_ptr + base, dx_r, mask=mask)
+
+
 class _PackPair(torch.autograd.Function):
     @staticmethod
     def forward(ctx, left, right):
@@ -30,6 +107,43 @@ class _PackPair(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         return grad_out.float().split(ctx.width, dim=-1)
+
+
+class _NormPackPair(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, left: torch.Tensor, right: torch.Tensor, eps: float):
+        width = left.shape[-1]
+        rows = left.numel() // width
+        out = left.new_empty((*left.shape[:-1], 2 * width), dtype=torch.bfloat16)
+        inv_l = torch.empty((rows,), device=left.device, dtype=torch.float32)
+        inv_r = torch.empty((rows,), device=left.device, dtype=torch.float32)
+        block_h = triton.next_power_of_2(width)
+        with torch.cuda.device(left.device):
+            _norm_pack_pair_fwd[(rows,)](
+                left, right, out, inv_l, inv_r, rows, float(eps), WIDTH=width, BLOCK_H=block_h, num_warps=8
+            )
+        ctx.save_for_backward(left, right, inv_l, inv_r)
+        ctx.width = width
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        left, right, inv_l, inv_r = ctx.saved_tensors
+        needs_l, needs_r = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (needs_l or needs_r):
+            return None, None, None
+        grad_out = grad_out.contiguous()
+        width = ctx.width
+        rows = left.numel() // width
+        dx_l = torch.empty_like(left) if needs_l else left
+        dx_r = torch.empty_like(right) if needs_r else right
+        block_h = triton.next_power_of_2(width)
+        with torch.cuda.device(left.device):
+            _norm_pack_pair_bwd[(rows,)](
+                left, right, inv_l, inv_r, grad_out, dx_l, dx_r, rows,
+                WIDTH=width, BLOCK_H=block_h, NEEDS_LEFT=needs_l, NEEDS_RIGHT=needs_r, num_warps=8,
+            )
+        return dx_l if needs_l else None, dx_r if needs_r else None, None
 
 
 def pack_gate_pair(left, right, dtype):
@@ -57,3 +171,30 @@ def pack_gate_pair(left, right, dtype):
     ):
         return torch.cat([left, right], dim=-1).to(dtype)
     return _PackPair.apply(left, right)
+
+
+def fused_norm_pack_pair(left: torch.Tensor, right: torch.Tensor, eps: float, dtype: torch.dtype):
+    if (
+        not STAGE_GATE_PAIR
+        or torch.compiler.is_compiling()
+        or type(left) is not torch.Tensor
+        or type(right) is not torch.Tensor
+        or not left.is_cuda
+        or left.device != right.device
+        or left.dtype != torch.float32
+        or right.dtype != torch.float32
+        or dtype != torch.bfloat16
+        or left.ndim != 3
+        or not left.numel()
+        or left.shape != right.shape
+        or not left.is_contiguous()
+        or not right.is_contiguous()
+        or torch.is_inference_mode_enabled()
+        or torch.jit.is_tracing()
+        or torch._C._are_functorch_transforms_active()
+        or torch.autograd.forward_ad._current_level >= 0
+        or torch._C._len_torch_dispatch_stack()
+        or torch._C._len_torch_function_stack()
+    ):
+        return None
+    return _NormPackPair.apply(left, right, float(eps))

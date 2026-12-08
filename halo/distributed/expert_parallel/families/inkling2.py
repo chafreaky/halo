@@ -36,6 +36,24 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         self.act_fn = experts.act_fn
         self._fused_glu_mul = experts.act_fn.forward
 
+    def _glu_combine_packed(self, gate_up: torch.Tensor) -> torch.Tensor:
+        if (
+            gate_up.is_cuda
+            and gate_up.ndim == 2
+            and gate_up.stride(-1) == 1
+            and gate_up.shape[-1] % 2 == 0
+            and gate_up.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and not torch._C._are_functorch_transforms_active()
+            and hasattr(self, "act_fn")
+            and hasattr(self.act_fn, "gate_softcap")
+            and hasattr(self.act_fn, "up_softcap")
+        ):
+            from halo.kernels.softcapped_swiglu import SoftcappedSwiGLUPacked  # noqa: PLC0415
+
+            caps = (float(self.act_fn.gate_softcap.softcap), float(self.act_fn.up_softcap.softcap))
+            return SoftcappedSwiGLUPacked.apply(gate_up, caps)
+        return super()._glu_combine_packed(gate_up)
+
 
 class EPInkling2LoopMoELayer(EPInkling2MoELayer):
     """Inkling-2-Mini's ``Inkling2LoopSparseMoeBlock``, a copy of Inkling 2's block. A looped layer's block runs once
