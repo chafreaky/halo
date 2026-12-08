@@ -1,0 +1,58 @@
+{
+  "run_id": "rtx-gate-staging-01",
+  "classification": "Unpaired single-run diagnostics, stock from separate prior launches",
+  "points": {
+    "1024x8": {
+      "rate": 2857.0090393712912,
+      "allocated_gib": 77.78178024291992,
+      "stock_median_rate": 1591.4301569659406,
+      "diagnostic_checks_against_archived_stock": {
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "step1_loss": {
+          "head": [
+            0.8451260328292847
+          ],
+          "band": [
+            0.8392872601747513,
+            0.8562425583600998
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        }
+      },
+      "profile": {
+        "wall_ms": [
+          2969.326857421875,
+          2973.955537109375
+        ],
+        "gpu_busy_fraction": [
+          0.9806910496169766,
+          0.9800135513700095
+        ],
+        "grouped_gemm_fraction": 0.174288979205801,
+        "flexattention_fraction": 0.0996513941214067,
+        "lora_A_B_forward_and_replay_fraction": 0.004344580329535369,
+        "sha256": "61882ba8ac068bf9784e984440b115529315ff18fbdcdce0d493a44dd600f0e7"
+      }
+    }
+  }
+}
