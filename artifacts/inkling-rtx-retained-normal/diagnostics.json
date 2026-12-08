@@ -1,0 +1,44 @@
+{
+  "run_id": "rtx-retained-normal-01",
+  "classification": "Unpaired single-run diagnostics, stock from separate prior launches",
+  "points": {
+    "1024x1": {
+      "rate": 1909.8408654324658,
+      "allocated_gib": 72.58199214935303,
+      "stock_median_rate": 1114.852933589337,
+      "diagnostic_checks_against_archived_stock": {
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "step1_loss": {
+          "head": [
+            1.276176929473877
+          ],
+          "band": [
+            1.2688587033748626,
+            1.2944922125339509
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    }
+  }
+}
