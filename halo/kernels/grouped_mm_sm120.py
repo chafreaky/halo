@@ -57,10 +57,7 @@ def _grouped_mm_kernel(
     expert = low
     if expert >= NUM_EXPERTS:
         return
-    if expert == 0:  # noqa: SIM108 - avoid evaluating the invalid offs[-1] load in the alternate expression.
-        prev_end = 0
-    else:
-        prev_end = tl.load(offs_ptr + expert - 1).to(tl.int64)
+    prev_end = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0).to(tl.int64)
     end = tl.load(offs_ptr + expert).to(tl.int64)
     local_tile = pid - (prev_end // BM + expert)
     row_start = prev_end + local_tile * BM
