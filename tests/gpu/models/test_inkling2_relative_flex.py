@@ -101,6 +101,78 @@ def check_packed_documents_stay_apart(family: str = "inkling2_text") -> None:
     )
 
 
+def check_batched_matches_rows_and_bias_gradients() -> None:
+    """Two distinct packed masks and padding share one batch call and match independent row calls."""
+    batch, heads, kv_heads, head_dim, length, extent = 2, 4, 2, 16, 160, 32
+    generator = torch.Generator(device=DEV).manual_seed(5)
+    positions = torch.stack(
+        [
+            torch.cat([torch.arange(70), torch.arange(90)]),
+            torch.cat([torch.zeros(9, dtype=torch.long), torch.arange(50), torch.arange(101)]),
+        ]
+    ).to(DEV)
+    attention_mask = torch.ones(batch, length, device=DEV, dtype=torch.long)
+    attention_mask[1, :9] = 0
+    shapes = {
+        "query": (batch, heads, length, head_dim),
+        "key": (batch, kv_heads, length, head_dim),
+        "value": (batch, kv_heads, length, head_dim),
+        "raw_bias": (batch, length, heads, extent),
+        "sinks": (batch, heads, length, 1),
+    }
+    base = {
+        name: torch.randn(*shape, device=DEV, dtype=torch.float32, generator=generator)
+        for name, shape in shapes.items()
+    }
+    probe = torch.randn(batch, length, heads, head_dim, device=DEV, generator=generator)
+
+    def run(batched: bool):
+        inputs = {name: tensor.detach().clone().requires_grad_() for name, tensor in base.items()}
+        bias = inputs["raw_bias"].transpose(1, 2)
+        if batched:
+            output, _ = inkling2_relative_flex_attention(
+                _Layer(),
+                inputs["query"],
+                inputs["key"],
+                inputs["value"],
+                attention_mask,
+                head_dim**-0.5,
+                sliding_window=48,
+                position_bias=bias,
+                sinks=inputs["sinks"],
+                position_ids=positions,
+            )
+        else:
+            rows = []
+            for row in range(batch):
+                output_row, _ = inkling2_relative_flex_attention(
+                    _Layer(),
+                    inputs["query"][row : row + 1],
+                    inputs["key"][row : row + 1],
+                    inputs["value"][row : row + 1],
+                    attention_mask[row : row + 1],
+                    head_dim**-0.5,
+                    sliding_window=48,
+                    position_bias=bias[row : row + 1],
+                    sinks=inputs["sinks"][row : row + 1],
+                    position_ids=positions[row : row + 1],
+                )
+                rows.append(output_row)
+            output = torch.cat(rows)
+        gradients = torch.autograd.grad(
+            output,
+            (inputs["query"], inputs["key"], inputs["value"], inputs["raw_bias"], inputs["sinks"]),
+            grad_outputs=probe,
+        )
+        return output.detach(), tuple(gradient.detach() for gradient in gradients)
+
+    batched_output, batched_gradients = run(True)
+    row_output, row_gradients = run(False)
+    torch.testing.assert_close(batched_output, row_output, atol=2e-5, rtol=2e-5)
+    for batched_gradient, row_gradient in zip(batched_gradients, row_gradients, strict=True):
+        torch.testing.assert_close(batched_gradient, row_gradient, atol=2e-5, rtol=2e-5)
+
+
 class _Layer(torch.nn.Module):
     num_key_value_groups = 6
     training = True
@@ -237,6 +309,7 @@ def run(ctx) -> dict:
     record_check(checks, "matches_eager", check_matches_eager)
     record_check(checks, "matches_eager_over_several_tiles", lambda: check_matches_eager(SEVERAL_TILES))
     record_check(checks, "packed_documents_stay_apart", check_packed_documents_stay_apart)
+    record_check(checks, "batched_matches_rows_and_bias_gradients", check_batched_matches_rows_and_bias_gradients)
     record_check(checks, "mini_matches_eager", lambda: check_matches_eager(family="inkling2_loop_text"))
     record_check(
         checks, "mini_packed_documents_stay_apart", lambda: check_packed_documents_stay_apart("inkling2_loop_text")

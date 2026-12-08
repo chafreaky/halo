@@ -1,7 +1,4 @@
-"""The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
-logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
-KV-cache decode step runs the eager attention."""
+"""Inkling 2's relative logits, sinks and packed-document masks on compiled block-sparse FlexAttention."""
 
 from __future__ import annotations
 
@@ -37,13 +34,10 @@ _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 3
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
-# Dynamo specializes an axis of size 1, so every call is one row of more than one tile: a batch runs row by row, and a
-# shorter row is padded to this length.
+# Dynamo specializes an axis of size 1; singleton calls stay singleton, while multi-row calls use one dynamic batch.
 _MIN_ROW_LENGTH = _TILE + 1
 
-# Every call has one shape family per attention signature (heads, widths, relative extent and scaling of the layer; all
-# inputs requiring grad or none), so it compiles twice per signature, a training and a forward-only graph, both at
-# warm-up. Dynamic, so each micro-batch's length reuses the graph.
+# Warm-up compiles singleton and dynamic-batch graphs, each for grad and no-grad execution.
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
@@ -82,29 +76,47 @@ def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
         return _compiled_block_mask(mask_mod, B=1, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
 
 
-def _row_block_masks(
-    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
-) -> list[BlockMask]:
-    """One mask per batch row, each over ``max(length, _MIN_ROW_LENGTH)`` tokens: a padding token past ``length``
-    reaches itself alone. ``position_ids`` is ``[batch, seq]`` or one ``[1, seq]`` row every batch row shares."""
-    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
-    key = (window, batch, length)
-    entry = cache.get(key)
-    if entry is not None and entry[0] is padding_mask:
-        return entry[1]
+def _batch_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
+    """One block mask for ``first`` and ``valid`` of shape ``[batch, seq]``."""
+    batch, length = first.shape
 
+    def mask_mod(b, h, q_idx, kv_idx):
+        return (kv_idx <= q_idx) & (kv_idx >= first[b, q_idx]) & (valid[b, kv_idx] > 0)
+
+    with torch.no_grad(), torch.autocast(first.device.type, enabled=False):
+        return _compiled_block_mask(mask_mod, B=batch, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
+
+
+def _mask_inputs(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     first = _first_keys(position_ids, window, batch, length)
-    if padding_mask is None:
-        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
-    else:
-        valid = padding_mask.bool().to(torch.int32)
+    valid = (
+        torch.ones(batch, length, dtype=torch.int32, device=first.device)
+        if padding_mask is None
+        else padding_mask.bool().to(torch.int32)
+    )
     if length < _MIN_ROW_LENGTH:
         tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
         first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
         valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
+    return first, valid
+
+
+def _row_block_masks(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> list[BlockMask]:
+    """One mask per row for the singleton path, padded to at least ``_MIN_ROW_LENGTH`` tokens."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    key = ("rows", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+
+    first, valid = _mask_inputs(position_ids, padding_mask, window, batch, length)
     # Each row's bounds as tensors of their own: the compiled graph guards on the batch size of a view's base.
     block_masks = [
         _row_block_mask(row_first.clone(), row_valid.clone())
@@ -112,6 +124,25 @@ def _row_block_masks(
     ]
     cache[key] = (padding_mask, block_masks)
     return block_masks
+
+
+def _batched_block_mask(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> BlockMask:
+    """A cached batch-aware sparse mask; no dense per-example attention mask is materialized."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    key = ("batch", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+
+    first, valid = _mask_inputs(position_ids, padding_mask, window, batch, length)
+    block_mask = _batch_block_mask(first, valid)
+    cache[key] = (padding_mask, block_mask)
+    return block_mask
 
 
 def _relative_score_mod(position_bias: torch.Tensor):
@@ -151,6 +182,7 @@ def inkling2_relative_flex_attention(
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
     ``[B, H, Q, rel_extent]`` logits, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
 
+    Multi-row calls use one batch-indexed block mask and FlexAttention invocation; no dense attention mask is built.
     The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
     ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
     ``exp(sink) / (exp(lse) + exp(sink))`` of the softmax mass, so the output is the sink-free attention scaled by
@@ -193,7 +225,11 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
+    if batch == 1:
+        block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
+        block_mask = block_masks[0]
+    else:
+        block_mask = _batched_block_mask(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
@@ -210,33 +246,20 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
-    outputs, normalizers = [], []
-    # Per-row slicing gives every row its own SliceBackward. Each backward then materializes a full-batch zero
-    # gradient and accumulates it into the input. One split per input has a single combined backward instead. Keep
-    # the singleton case intact; it is already one row and has no repeated full-batch zero-fill to avoid.
-    row_views = (
-        tensor.split(1, dim=0) if batch > 1 else (tensor[0:1],) for tensor in (query, key, value, position_bias)
-    )
-    query_rows, key_rows, value_rows, bias_rows = row_views
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for query_row, key_row, value_row, bias_row, block_mask in zip(
-            query_rows, key_rows, value_rows, bias_rows, block_masks, strict=True
-        ):
-            out, aux = _compiled_flex(
-                query_row,
-                key_row,
-                value_row,
-                score_mod=_relative_score_mod(bias_row),
-                block_mask=block_mask,
-                scale=scaling,
-                enable_gqa=key.shape[1] != query.shape[1],
-                return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
-            )
-            outputs.append(out)
-            normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+        out, aux = _compiled_flex(
+            query,
+            key,
+            value,
+            score_mod=_relative_score_mod(position_bias),
+            block_mask=block_mask,
+            scale=scaling,
+            enable_gqa=key.shape[1] != query.shape[1],
+            return_aux=AuxRequest(lse=True),
+            kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+        )
+    out = out[:, :, :length]
+    lse = aux.lse[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
@@ -271,8 +294,7 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
-    so no rank compiles one mid-run. Rank-local; the caller fences it."""
+    """Compile singleton and dynamic-batch mask/attention graphs in training and forward-only modes before the run."""
     calls = _warmup_calls(model)
     if not calls:
         return
@@ -282,26 +304,31 @@ def warm_inkling2_relative_flex_kernels(
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
-        for records_grad in (True, False):
+        for batch in (1, 2):
+            row_positions = position_ids.expand(batch, -1).clone()
+            if batch == 2:
+                # A second document boundary verifies the batch-indexed mask path during warm-up.
+                row_positions[1] = torch.cat([torch.arange(span // 2), torch.arange(seq - span // 2)]).to(device)
+            for records_grad in (True, False):
 
-            def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
-                return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
+                def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
+                    return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
 
-            out, _ = inkling2_relative_flex_attention(
-                None,
-                zeros(1, call.heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
-                None,
-                call.scaling,
-                # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
-                sinks=zeros(1, call.heads, seq, 1),
-                position_ids=position_ids,
-            )
-            if records_grad:
-                out.sum().backward()
+                out, _ = inkling2_relative_flex_attention(
+                    None,
+                    zeros(batch, call.heads, seq, call.head_dim),
+                    zeros(batch, call.kv_heads, seq, call.head_dim),
+                    zeros(batch, call.kv_heads, seq, call.head_dim),
+                    None,
+                    call.scaling,
+                    # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
+                    position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
+                    sinks=zeros(batch, call.heads, seq, 1),
+                    position_ids=row_positions,
+                )
+                if records_grad:
+                    out.sum().backward()
     logger.info(
-        f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "
-        "forward-only)"
+        f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} signature(s) for "
+        "singleton and batched (training and forward-only)"
     )

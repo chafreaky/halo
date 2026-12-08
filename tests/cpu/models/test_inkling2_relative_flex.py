@@ -81,7 +81,7 @@ def kernel_on_cpu(calls: list | None = None):
 
     def traced(query, key, value, **kwargs):
         if calls is not None:
-            calls.append((query.shape[2], key.shape[2]))
+                calls.append((query.shape[0], query.shape[2], key.shape[2]))
         return compiled(query, key, value, **kwargs)
 
     with (
@@ -157,6 +157,35 @@ def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(ca
     assert expected.full_kv_num_blocks.sum() > 0, "premise: the case has full blocks"
 
 
+def test_one_batched_block_mask_covers_distinct_packed_rows_and_padding():
+    length = _MASK_LENGTH
+    position_ids = torch.stack(
+        [
+            torch.cat([torch.arange(260), torch.arange(260)]),
+            torch.cat([torch.zeros(17, dtype=torch.long), torch.arange(180), torch.arange(170), torch.arange(153)]),
+        ]
+    )
+    padding_mask = torch.ones(2, length, dtype=torch.long)
+    padding_mask[1, :17] = 0
+    window = 300
+    reference = _dense_reference(position_ids, padding_mask, window, 2, length)
+    block_mask = kernel._batched_block_mask(position_ids, padding_mask, window, 2, length)
+    per_score = create_mask(block_mask.mask_mod, 2, 1, length, length, device="cpu")
+    expected = create_block_mask(
+        lambda b, h, q_idx, kv_idx: reference[b, q_idx, kv_idx],
+        B=2,
+        H=None,
+        Q_LEN=length,
+        KV_LEN=length,
+        device="cpu",
+    )
+    assert torch.equal(per_score[:, 0], reference)
+    assert torch.equal(block_mask.to_dense(), expected.to_dense())
+    assert torch.equal(block_mask.kv_num_blocks, expected.kv_num_blocks)
+    assert torch.equal(block_mask.full_kv_num_blocks, expected.full_kv_num_blocks)
+    assert kernel._batched_block_mask(position_ids, padding_mask, window, 2, length) is block_mask
+
+
 def test_a_row_shorter_than_two_tiles_pads_with_tokens_that_reach_themselves_alone():
     length, padded = 40, kernel._MIN_ROW_LENGTH
     (block_mask,) = kernel._row_block_masks(_packed_positions((25, 15)), None, 10, 1, length)
@@ -183,7 +212,8 @@ def test_a_padded_batch_matches_eager():
     calls: list = []
     with kernel_on_cpu(calls):
         flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=attention_mask)
-    assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row and layer"
+    assert len(calls) == model.config.num_hidden_layers, "one batched call per layer"
+    assert all(batch == 2 for batch, _, _ in calls)
     real = attention_mask.bool()
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
@@ -316,8 +346,8 @@ def test_generation_decodes_on_the_eager_attention():
         flex = generate(INKLING2_RELATIVE_FLEX)
     assert flex.shape == (2, 30 + new_tokens)
     assert torch.equal(flex, eager)
-    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * (2 * model.config.num_hidden_layers)
-    assert calls == prefill, "the prefill alone runs the compiled kernel, each row padded past one tile"
+    prefill = [(2, kernel._MIN_ROW_LENGTH, kernel._MIN_ROW_LENGTH)] * model.config.num_hidden_layers
+    assert calls == prefill, "the padded prefill runs once per layer; each row stays inside the sparse mask"
 
 
 def _train_only_output_projections(model) -> None:
@@ -348,7 +378,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
         # Sliding and full layers share the tiny config's heads and relative extent: one signature, training and
         # forward-only.
-        assert len(calls) == 2
+        assert len(calls) == 4, "singleton and dynamic-batch signatures, each with and without gradients"
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
             for row in rows:
                 for train in (True, False):
@@ -357,7 +387,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
+                    assert len(calls) == _layer_calls(model), "one FlexAttention call per layer visit"
 
 
 def test_the_warmup_skips_a_model_on_another_attention():
