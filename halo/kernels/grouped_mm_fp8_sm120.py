@@ -9,6 +9,7 @@ forward (``A @ W``) and input-gradient backward (``dY @ W.T``).
 from __future__ import annotations
 
 import logging
+import threading
 
 import torch
 import triton
@@ -19,9 +20,21 @@ from halo.env import env_flag
 logger = logging.getLogger(__name__)
 
 FUSE_FP8_EXPERTS = env_flag("HALO_INKLING_FP8_EXPERTS", True)
+FUSE_FP8_TMA = env_flag("HALO_INKLING_FP8_TMA", True)
 FP8_SCALE_ATTR = "_halo_fp8_expert_scale"
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
+_TMA_ALLOCATOR_LOCAL = threading.local()
+
+
+def _tma_alloc(size: int, alignment: int, stream: int) -> torch.Tensor:
+    return torch.empty(size, device="cuda", dtype=torch.int8)
+
+
+def _ensure_tma_allocator() -> None:
+    if not getattr(_TMA_ALLOCATOR_LOCAL, "is_set", False):
+        triton.set_allocator(_tma_alloc)
+        _TMA_ALLOCATOR_LOCAL.is_set = True
 
 
 @triton.jit
@@ -136,6 +149,156 @@ def _grouped_mm_fp8_kernel(
         )
 
 
+@triton.jit
+def _tma_grouped_mm_fp8_nn_kernel(
+    a_ptr,
+    as_ptr,
+    b_ptr,
+    bs_ptr,
+    offs_ptr,
+    out_ptr,
+    total_rows,
+    k_size: tl.constexpr,
+    n_size: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    col_tiles: tl.constexpr = tl.cdiv(n_size, BN)
+    pid = tile // col_tiles
+    col_tile = tile % col_tiles
+
+    low = 0
+    high = NUM_EXPERTS
+    while low < high:
+        mid = (low + high) // 2
+        end = tl.load(offs_ptr + mid)
+        if end // BM + mid + 1 > pid:
+            high = mid
+        else:
+            low = mid + 1
+    expert = low
+    if expert >= NUM_EXPERTS:
+        return
+    prev_end = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
+    end = tl.load(offs_ptr + expert)
+    local_tile = pid - (prev_end // BM + expert)
+    row_start = prev_end + local_tile * BM
+    if (row_start >= end) | (row_start >= total_rows):
+        return
+    m_len = tl.minimum(end, total_rows) - prev_end
+    local_row = local_tile * BM
+
+    a_desc = tl.make_tensor_descriptor(
+        a_ptr + prev_end.to(tl.int64) * k_size,
+        shape=[m_len, k_size],
+        strides=[k_size, 1],
+        block_shape=[BM, BK],
+    )
+    b_desc = tl.make_tensor_descriptor(
+        b_ptr + expert.to(tl.int64) * k_size * n_size,
+        shape=[k_size, n_size],
+        strides=[n_size, 1],
+        block_shape=[BK, BN],
+    )
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, k_size, BK):
+        a = a_desc.load([local_row, k])
+        b = b_desc.load([k, col_tile * BN])
+        acc = tl.dot(a, b, acc)
+
+    rows = row_start + tl.arange(0, BM)
+    row_mask = (rows < end) & (rows < total_rows)
+    a_scale = tl.load(as_ptr + rows, mask=row_mask, other=0.0)
+    b_scale = tl.load(bs_ptr + expert)
+    acc = acc * (a_scale[:, None] * b_scale)
+
+    out_desc = tl.make_tensor_descriptor(
+        out_ptr + prev_end.to(tl.int64) * n_size,
+        shape=[m_len, n_size],
+        strides=[n_size, 1],
+        block_shape=[BM, BN],
+    )
+    out_desc.store([local_row, col_tile * BN], acc.to(tl.bfloat16))
+
+
+@triton.jit
+def _tma_grouped_mm_fp8_nt_kernel(
+    a_ptr,
+    as_ptr,
+    b_ptr,
+    bs_ptr,
+    offs_ptr,
+    out_ptr,
+    total_rows,
+    k_size: tl.constexpr,
+    n_size: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    col_tiles: tl.constexpr = tl.cdiv(n_size, BN)
+    pid = tile // col_tiles
+    col_tile = tile % col_tiles
+
+    low = 0
+    high = NUM_EXPERTS
+    while low < high:
+        mid = (low + high) // 2
+        end = tl.load(offs_ptr + mid)
+        if end // BM + mid + 1 > pid:
+            high = mid
+        else:
+            low = mid + 1
+    expert = low
+    if expert >= NUM_EXPERTS:
+        return
+    prev_end = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
+    end = tl.load(offs_ptr + expert)
+    local_tile = pid - (prev_end // BM + expert)
+    row_start = prev_end + local_tile * BM
+    if (row_start >= end) | (row_start >= total_rows):
+        return
+    m_len = tl.minimum(end, total_rows) - prev_end
+    local_row = local_tile * BM
+
+    a_desc = tl.make_tensor_descriptor(
+        a_ptr + prev_end.to(tl.int64) * k_size,
+        shape=[m_len, k_size],
+        strides=[k_size, 1],
+        block_shape=[BM, BK],
+    )
+    b_desc = tl.make_tensor_descriptor(
+        b_ptr + expert.to(tl.int64) * n_size * k_size,
+        shape=[n_size, k_size],
+        strides=[k_size, 1],
+        block_shape=[BN, BK],
+    )
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, k_size, BK):
+        a = a_desc.load([local_row, k])
+        b = b_desc.load([col_tile * BN, k])
+        acc = tl.dot(a, tl.trans(b), acc)
+
+    rows = row_start + tl.arange(0, BM)
+    row_mask = (rows < end) & (rows < total_rows)
+    a_scale = tl.load(as_ptr + rows, mask=row_mask, other=0.0)
+    b_scale = tl.load(bs_ptr + expert)
+    acc = acc * (a_scale[:, None] * b_scale)
+
+    out_desc = tl.make_tensor_descriptor(
+        out_ptr + prev_end.to(tl.int64) * n_size,
+        shape=[m_len, n_size],
+        strides=[n_size, 1],
+        block_shape=[BM, BN],
+    )
+    out_desc.store([local_row, col_tile * BN], acc.to(tl.bfloat16))
+
+
 def _run_grouped_mm_fp8(
     mat_a: torch.Tensor,
     w_fp8: torch.Tensor,
@@ -150,6 +313,55 @@ def _run_grouped_mm_fp8(
     if total_rows == 0 or n_size == 0:
         return out
     a_fp8, a_scales = quant_row_fp8(mat_a)
+
+    if (
+        FUSE_FP8_TMA
+        and hasattr(tl, "make_tensor_descriptor")
+        and mat_a.dtype == torch.bfloat16
+        and k_size % 128 == 0
+        and n_size % 16 == 0
+    ):
+        is_nn = (
+            w_fp8.stride(2) == 1
+            and w_fp8.stride(1) == n_size
+            and w_fp8.stride(0) == k_size * n_size
+        )
+        is_nt = (
+            w_fp8.stride(1) == 1
+            and w_fp8.stride(2) == k_size
+            and w_fp8.stride(0) == k_size * n_size
+        )
+        if is_nn or is_nt:
+            _ensure_tma_allocator()
+            if total_rows >= 16384:
+                bm = 128
+                bn = 256 if n_size >= 2048 else 128
+                bk, nw, ns = 128, 8, 3
+            else:
+                bm = 64
+                bn = 256 if n_size >= 2048 else 128
+                bk, nw, ns = 128, (8 if bn == 256 else 4), 3
+            row_tiles = total_rows // bm + num_experts
+            kernel = _tma_grouped_mm_fp8_nn_kernel if is_nn else _tma_grouped_mm_fp8_nt_kernel
+            kernel[(row_tiles * triton.cdiv(n_size, bn),)](
+                a_fp8,
+                a_scales,
+                w_fp8,
+                w_scales,
+                offs,
+                out,
+                total_rows,
+                k_size,
+                n_size,
+                NUM_EXPERTS=num_experts,
+                BM=bm,
+                BN=bn,
+                BK=bk,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            return out
+
     if n_size >= 2048 and total_rows >= 16384:
         bm, bn, bk, nw, ns = 128, 256, 64, 8, 3
     else:
