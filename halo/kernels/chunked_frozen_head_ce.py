@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 
 import torch
 import torch.nn.functional as F
@@ -313,7 +314,7 @@ def chunked_frozen_head_cross_entropy(
     weight: torch.Tensor,
     labels: torch.Tensor,
     *,
-    chunk_size: int = 128,
+    chunk_size: int | None = None,
     softcap: float | None = None,
     reduction: str = "mean",
     num_items_in_batch: int | torch.Tensor | None = None,
@@ -328,6 +329,8 @@ def chunked_frozen_head_cross_entropy(
     mean over all-ignored targets follows PyTorch CE and is NaN; an explicit
     positive denominator yields zero. Metrics average only non-ignored targets.
     """
+    if chunk_size is None:
+        chunk_size = int(os.environ.get("HALO_INKLING_HEAD_CHUNK_SIZE", "1024"))
     if metric_semantics not in ("true", "liger_mutated_input"):
         raise ValueError("metric_semantics must be 'true' or 'liger_mutated_input'")
     if reduction not in ("mean", "sum"):

@@ -17,8 +17,9 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.gated_residual import inkling2_message_gate_mix, warm_inkling2_message_gate_mix
-from halo.kernels.inkling2_block_residual import fused_block_attention_residual
+from halo.kernels.inkling2_block_residual import fused_block_attention_residual, fused_message_attention_residual
 from halo.kernels.inkling2_flash_rel_attn import FUSE_FLASH_REL_ATTN, LowRankRelativeBias
+from halo.kernels.inkling2_l2_clip import fused_l2_clip
 from halo.kernels.inkling2_output_gate import (
     FUSE_OUTPUT_GATE,
     inkling2_loop_output_gate,
@@ -387,7 +388,24 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
         pending = None
         stacked_states = _normalized_message_states(norm, block_states, partial_block_states)
     hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
+    raw_queries = self.query[loop_layer_idx]
+    if env_flag("HALO_INKLING2_BLOCK_RESIDUAL_TRITON", False):
+        fused = fused_message_attention_residual(stacked_states, raw_queries)
+        if fused is not None:
+            if (
+                pending is not None
+                and fused.device.type == "cuda"
+                and not torch.is_autocast_enabled("cuda")
+            ):
+                layer = owner.layers[owner.config.loop_layer_index_start + loop_layer_idx]
+                if (
+                    getattr(layer, "gradient_checkpointing", False)
+                    and getattr(getattr(layer, "_gradient_checkpointing_func", None), "_inkling_message_factors", False)
+                    and not _has_module_hooks(layer)
+                ):
+                    pending[:] = (weakref.ref(fused), fused._version, raw_queries, stacked_states, True)
+            return fused
+    queries = raw_queries.float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     weights = weights.transpose(-1, -2)
@@ -405,7 +423,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
             and getattr(getattr(layer, "_gradient_checkpointing_func", None), "_inkling_message_factors", False)
             and not _has_module_hooks(layer)
         ):
-            pending[:] = (weakref.ref(messages), messages._version, weights, stacked_states)
+            pending[:] = (weakref.ref(messages), messages._version, weights, stacked_states, False)
     return messages
 
 
@@ -416,7 +434,7 @@ def _checkpoint_message(checkpoint):
         pending = scope[-1] if scope is not None else None
         if not pending:
             return checkpoint(function, *args, **kwargs)
-        original, version, weights, states = pending
+        original, version, factor, states, is_fused_query = pending
         pending.clear()
         if (
             len(args) != 3
@@ -427,12 +445,18 @@ def _checkpoint_message(checkpoint):
         ):
             return checkpoint(function, *args, **kwargs)
 
-        def read_and_run(hidden, blocks, weights, states):
+        def read_and_run(hidden, blocks, factor_arg, states_arg):
             # The first reentrant pass has the original tensor on the caller's stack. Backward keeps only its factors.
             message = None if torch.is_grad_enabled() else original()
-            return function(hidden, blocks, weights @ states if message is None else message)
+            if message is None:
+                message = (
+                    fused_message_attention_residual(states_arg, factor_arg)
+                    if is_fused_query
+                    else factor_arg @ states_arg
+                )
+            return function(hidden, blocks, message)
 
-        return checkpoint(read_and_run, args[0], args[1], weights, states, **kwargs)
+        return checkpoint(read_and_run, args[0], args[1], factor, states, **kwargs)
 
     run._inkling_message_factors = True
     return run
@@ -655,6 +679,46 @@ def _dynamic_short_convolution_forward(upstream):
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
+def _clip_forward(owner, upstream, scaled: bool):
+    @functools.wraps(upstream)
+    def forward(self, hidden_states, *args, **kwargs):
+        x = hidden_states
+        scale = self.scale if scaled else None
+        if (
+            torch.compiler.is_compiling()
+            or type(self) is not owner
+            or type(x) is not torch.Tensor
+            or not x.is_cuda
+            or x.dtype != torch.bfloat16
+            or x.ndim != 4
+            or not x.is_contiguous()
+            or x.numel() == 0
+            or x.shape[-1] not in (16, 128)
+            or type(self.threshold) not in (float, int)
+            or torch._C._are_functorch_transforms_active()
+            or torch.autograd.forward_ad._current_level >= 0
+            or torch.jit.is_tracing()
+            or _has_module_hooks(self)
+            or (scaled and (len(args) > 1 or (args and kwargs) or set(kwargs) - {"position_ids"}))
+            or (not scaled and (args or kwargs))
+            or (
+                scaled
+                and (
+                    type(scale) is not nn.Parameter
+                    or scale.requires_grad
+                    or scale.device != x.device
+                    or scale.dtype not in (torch.bfloat16, torch.float32)
+                    or scale.shape != x.shape[-2:]
+                    or not scale.is_contiguous()
+                )
+            )
+        ):
+            return upstream(self, hidden_states, *args, **kwargs)
+        return fused_l2_clip(x, scale, self.threshold)
+
+    return forward
+
+
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
     """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
 
@@ -694,6 +758,14 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     unweighted_norm = cls("UnweightedRMSNorm")
     verify_upstream_parameters(unweighted_norm.forward, ("self", "hidden_states"), "_unweighted_rms_norm_forward")
     patch_layer_forward(unweighted_norm, _unweighted_rms_norm_forward(unweighted_norm.forward))
+    if prefix == "Inkling2Loop" and env_flag("HALO_INKLING_L2_CLIP", True):
+        for name, scaled in (("L2Clip", False), ("ScaledL2Clip", True)):
+            owner = cls(name)
+            original = owner.forward
+            if original.__module__ == owner.__module__ and original.__qualname__ == f"{owner.__qualname__}.forward":
+                params = ("self", "hidden_states", "position_ids") if scaled else ("self", "hidden_states")
+                verify_upstream_parameters(original, params, "_clip_forward")
+                patch_layer_forward(owner, _clip_forward(owner, original, scaled))
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
