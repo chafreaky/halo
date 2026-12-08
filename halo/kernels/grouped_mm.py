@@ -48,4 +48,11 @@ class _GroupedMMFunction(Function):
 
 
 def grouped_mm(mat_a, mat_b, *, offs=None):
+    # Keep the candidate isolated to frozen BF16 expert weights on SM120; all other
+    # cases continue through the native operator and its established autograd path.
+    if mat_a.is_cuda and mat_b.is_cuda and offs is not None and not mat_b.requires_grad:
+        from halo.kernels.grouped_mm_sm120 import grouped_mm_sm120, supports_grouped_mm_sm120  # noqa: PLC0415
+
+        if supports_grouped_mm_sm120(mat_a, mat_b, offs):
+            return grouped_mm_sm120(mat_a, mat_b, offs)
     return _GroupedMMFunction.apply(mat_a, mat_b, offs)
