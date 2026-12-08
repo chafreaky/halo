@@ -50,7 +50,7 @@ def _profile_one_pair() -> Counter[str]:
         torch.cuda.synchronize()
     with tempfile.TemporaryDirectory(prefix="inkling2-message-gate-profile-") as temporary:
         trace = Path(temporary) / "trace.json"
-        profiler.export_chrome_trace(trace)
+        profiler.export_chrome_trace(str(trace))
         events = json.loads(trace.read_text())["traceEvents"]
     return Counter(event["name"] for event in events if event.get("cat") == "kernel")
 
