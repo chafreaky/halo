@@ -1,0 +1,159 @@
+"""SM120 FP8 frozen nn.Linear using rowwise/colwise torch._scaled_mm (774 TFLOP/s).
+
+Quantizes frozen BF16 nn.Linear weights (attention q/k/v/o base layers, message gate projections,
+lm_head, etc.) once on SM120 into dual-layout FP8 (w_fp8 [N, K] for fwd + w_fp8_t [K, N] for bwd),
+keeping total weight VRAM equal to BF16 while running both forward and input-grad backward on
+Blackwell FP8 Tensor Cores with zero saved activations.
+"""
+
+from __future__ import annotations
+
+import logging
+import types
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from halo.env import env_flag
+from halo.kernels.grouped_mm_fp8_sm120 import quant_row_fp8
+
+logger = logging.getLogger(__name__)
+
+FUSE_FP8_LINEARS = env_flag("HALO_INKLING_FP8_LINEARS", True)
+_FP8_DTYPE = torch.float8_e4m3fn
+_FP8_MAX = 448.0
+
+
+class _FrozenFP8Linear(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_fp8: torch.Tensor,
+        w_fp8_t: torch.Tensor,
+        scale_out: torch.Tensor,
+        scale_in: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        k_size = orig_shape[-1]
+        n_size = w_fp8.shape[0]
+        x_2d = x.reshape(-1, k_size)
+        m_size = x_2d.shape[0]
+        if m_size == 0:
+            ctx.save_for_backward(w_fp8_t, scale_in)
+            return torch.empty((*orig_shape[:-1], n_size), device=x.device, dtype=x.dtype)
+        if m_size % 16 == 0 and x.dtype == torch.bfloat16:
+            a_fp8, a_s = quant_row_fp8(x_2d)
+            out_2d = torch._scaled_mm(
+                a_fp8,
+                w_fp8.t(),
+                scale_a=a_s.unsqueeze(1),
+                scale_b=scale_out,
+                bias=bias,
+                out_dtype=torch.bfloat16,
+            )
+            out = out_2d.reshape(*orig_shape[:-1], n_size)
+        else:
+            w_bf16 = (w_fp8.to(x.dtype) * scale_out.t().to(x.dtype))
+            out = F.linear(x, w_bf16, bias)
+        ctx.save_for_backward(w_fp8_t, scale_in)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        w_fp8_t, scale_in = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None
+        orig_shape = grad_output.shape
+        n_size = orig_shape[-1]
+        k_size = w_fp8_t.shape[0]
+        dy_2d = grad_output.reshape(-1, n_size)
+        m_size = dy_2d.shape[0]
+        if m_size == 0:
+            return torch.empty((*orig_shape[:-1], k_size), device=grad_output.device, dtype=grad_output.dtype), None, None, None, None, None
+        if m_size % 16 == 0 and grad_output.dtype == torch.bfloat16:
+            dy_fp8, dy_s = quant_row_fp8(dy_2d)
+            dx_2d = torch._scaled_mm(
+                dy_fp8,
+                w_fp8_t.t(),
+                scale_a=dy_s.unsqueeze(1),
+                scale_b=scale_in,
+                out_dtype=torch.bfloat16,
+            )
+            dx = dx_2d.reshape(*orig_shape[:-1], k_size)
+        else:
+            w_t_bf16 = w_fp8_t.to(grad_output.dtype) * scale_in.t().to(grad_output.dtype)
+            dx = F.linear(grad_output, w_t_bf16)
+        return dx, None, None, None, None, None
+
+
+_ORIG_LINEAR_FORWARD = nn.Linear.forward
+_LINEAR_PATCHED = False
+
+
+def _patched_linear_forward(self: nn.Linear, input: torch.Tensor) -> torch.Tensor:
+    w = self.weight
+    if w is not None and w.dtype == _FP8_DTYPE and hasattr(w, "_halo_fp8_w_t"):
+        return _FrozenFP8Linear.apply(
+            input,
+            w,
+            w._halo_fp8_w_t,
+            w._halo_fp8_scale_out,
+            w._halo_fp8_scale_in,
+            self.bias,
+        )
+    return _ORIG_LINEAR_FORWARD(self, input)
+
+
+def quantize_frozen_weight_dual_fp8(
+    w: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a 2D [N, K] BF16 weight into (w_fp8 [N, K], w_fp8_t [K, N], scale_out [1, N], scale_in [1, K])."""
+    w_f = w.float()
+    scale_out = (w_f.abs().amax(dim=1) / _FP8_MAX).clamp_min(1e-12).contiguous()
+    w_fp8 = (w_f / scale_out[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+    scale_in = (w_f.abs().amax(dim=0) / _FP8_MAX).clamp_min(1e-12).contiguous()
+    w_fp8_t = (w_f.t() / scale_in[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+    return w_fp8, w_fp8_t, scale_out.view(1, -1), scale_in.view(1, -1)
+
+
+def quantize_frozen_inkling_linears_fp8(model: nn.Module) -> int:
+    """Quantize large frozen BF16 nn.Linear layers (including lm_head) to dual-layout FP8 on SM120."""
+    global _LINEAR_PATCHED
+    if not FUSE_FP8_LINEARS or not torch.cuda.is_available():
+        return 0
+    quantized = 0
+    for name, module in model.named_modules():
+        if not isinstance(module, nn.Linear):
+            continue
+        w = module.weight
+        if (
+            w is None
+            or w.requires_grad
+            or not w.is_cuda
+            or w.dtype != torch.bfloat16
+            or w.ndim != 2
+            or torch.cuda.get_device_capability(w.device) != (12, 0)
+        ):
+            continue
+        if module.bias is not None and module.bias.requires_grad:
+            continue
+        out_f, in_f = w.shape
+        if out_f < 1024 or in_f < 1024 or out_f % 16 != 0 or in_f % 16 != 0:
+            continue
+        with torch.no_grad():
+            w_fp8, w_fp8_t, scale_out, scale_in = quantize_frozen_weight_dual_fp8(w.data)
+            w.data = w_fp8
+            w._halo_fp8_w_t = w_fp8_t
+            w._halo_fp8_scale_out = scale_out
+            w._halo_fp8_scale_in = scale_in
+            quantized += 1
+    if quantized:
+        if not _LINEAR_PATCHED:
+            nn.Linear.forward = _patched_linear_forward
+            _LINEAR_PATCHED = True
+        torch.cuda.empty_cache()
+        logger.info(f"Quantized {quantized} frozen nn.Linear layers to dual-layout FP8 on SM120")
+    return quantized

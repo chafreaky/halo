@@ -125,12 +125,26 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
             mutated_gradient_metrics_kernel,
         )
 
+        is_fp8_weight = weight.dtype == torch.float8_e4m3fn and hasattr(weight, "_halo_fp8_w_t")
+        if is_fp8_weight:
+            from halo.kernels.grouped_mm_fp8_sm120 import quant_row_fp8  # noqa: PLC0415
+
+            w_fp8_t = weight._halo_fp8_w_t
+            w_scale_out = weight._halo_fp8_scale_out
+            w_scale_in = weight._halo_fp8_scale_in
+
         for start in range(0, flat_hidden.shape[0], chunk_size):
             end = min(start + chunk_size, flat_hidden.shape[0])
             y = flat_labels[start:end].contiguous()
             mask = y != -100
             # Preserve Inkling's low-precision linear output followed by its fp32 final-logit softcap.
-            logits = F.linear(flat_hidden[start:end], weight).float()
+            if is_fp8_weight and (end - start) % 16 == 0:
+                h_fp8, h_s = quant_row_fp8(flat_hidden[start:end])
+                logits = torch._scaled_mm(
+                    h_fp8, weight.t(), scale_a=h_s.unsqueeze(1), scale_b=w_scale_out, out_dtype=torch.bfloat16
+                ).float()
+            else:
+                logits = F.linear(flat_hidden[start:end], weight).float()
             logits.div_(softcap).tanh_()
             tanh_values = logits.clone()
             logits.mul_(softcap)
@@ -164,7 +178,13 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
                 logits.mul_(tanh_values)
                 logits.masked_fill_(~mask[:, None], 0.0)
                 logits.mul_(normalization_scale)
-            grad_hidden[start:end] = F.linear(logits.to(weight.dtype), weight.t()).to(hidden.dtype)
+            if is_fp8_weight and (end - start) % 16 == 0:
+                dl_fp8, dl_s = quant_row_fp8(logits)
+                grad_hidden[start:end] = torch._scaled_mm(
+                    dl_fp8, w_fp8_t.t(), scale_a=dl_s.unsqueeze(1), scale_b=w_scale_in, out_dtype=torch.bfloat16
+                ).to(hidden.dtype)
+            else:
+                grad_hidden[start:end] = F.linear(logits.to(weight.dtype), weight.t()).to(hidden.dtype)
 
         ctx.save_for_backward(hidden, weight, labels, grad_hidden.view_as(hidden), denominator)
         ctx.chunk_size = int(chunk_size)

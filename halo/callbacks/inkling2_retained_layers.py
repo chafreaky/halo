@@ -279,9 +279,11 @@ class InklingRetainedLayersCallback(TrainerCallback):
             return
         self.model_layers = [weakref.ref(m) for m in model.modules() if type(m) in _LAYER_TYPES]
         if self.model_layers:
+            from halo.kernels.frozen_fp8_linear import quantize_frozen_inkling_linears_fp8  # noqa: PLC0415
             from halo.kernels.grouped_mm_fp8_sm120 import quantize_frozen_inkling_experts_fp8  # noqa: PLC0415
 
             quantize_frozen_inkling_experts_fp8(model)
+            quantize_frozen_inkling_linears_fp8(model)
             logger.info("Inkling reentrant tape found %d decoder layers", len(self.model_layers))
 
     def on_epoch_begin(self, args, state, control, **kwargs):
@@ -305,7 +307,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
             torch.cuda.empty_cache()
             self.release_cache = False
         free, total = torch.cuda.mem_get_info()
-        self.limit = int(total * 0.92) - max(0, total - free - torch.cuda.memory_reserved())
+        self.limit = int(total * 0.945) - max(0, total - free - torch.cuda.memory_reserved())
         if self.baseline is not None:
             peak, reserved = self.baseline
             available = max(0, self.limit - peak)
