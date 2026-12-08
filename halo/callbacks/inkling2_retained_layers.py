@@ -279,6 +279,9 @@ class InklingRetainedLayersCallback(TrainerCallback):
             return
         self.model_layers = [weakref.ref(m) for m in model.modules() if type(m) in _LAYER_TYPES]
         if self.model_layers:
+            from halo.kernels.grouped_mm_fp8_sm120 import quantize_frozen_inkling_experts_fp8  # noqa: PLC0415
+
+            quantize_frozen_inkling_experts_fp8(model)
             logger.info("Inkling reentrant tape found %d decoder layers", len(self.model_layers))
 
     def on_epoch_begin(self, args, state, control, **kwargs):
@@ -297,8 +300,8 @@ class InklingRetainedLayersCallback(TrainerCallback):
             return
         self.calls, self.costs, self.results = [], {}, {}
         self.admitted = set()
-        if self.release_cache:
-            # The previous trial released its tapes, but the allocator can keep their segments reserved.
+        if self.release_cache or self.phase == "measure":
+            # Release unused cached segments before measuring baseline or after a backoff.
             torch.cuda.empty_cache()
             self.release_cache = False
         free, total = torch.cuda.mem_get_info()
