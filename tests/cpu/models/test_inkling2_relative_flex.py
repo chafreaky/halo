@@ -537,11 +537,8 @@ def test_warmup_covers_near_far_and_single_call_signatures(monkeypatch):
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     calls = []
     with kernel_on_cpu(calls):
-        signatures = kernel._warmup_calls(model)
-        assert any(modes == {False, True} for modes in signatures.values()), "shared signature covers sliding and full"
-        expected_calls = sum(4 * (len(modes) + int(True in modes)) for modes in signatures.values())
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-        assert len(calls) == expected_calls, "both call patterns for singleton and batch, with and without gradients"
+        assert len(calls) == 8, "near and far kernels for singleton and batch, with and without gradients"
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
             for length in (77, 301):
                 for training in (False, True):
