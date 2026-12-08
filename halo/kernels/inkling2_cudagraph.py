@@ -60,10 +60,18 @@ class InklingCUDAGraphRunner:
             or torch.cuda.get_device_capability() != (12, 0)
         ):
             return False
-        # Only capture once all decoder layers have disabled gradient checkpointing (48/48 fit).
+        # Only capture once all Inkling2Loop text decoder layers have disabled gradient checkpointing (48/48 fit).
+        from transformers.models.inkling2_loop import modeling_inkling2_loop as inkling  # noqa: PLC0415
+
+        layer_types = (
+            inkling.Inkling2LoopFullDecoderLayer,
+            inkling.Inkling2LoopSlidingDecoderLayer,
+            inkling.Inkling2LoopFullLoopDecoderLayer,
+            inkling.Inkling2LoopSlidingLoopDecoderLayer,
+        )
         has_decoder = False
         for m in model.modules():
-            if hasattr(m, "gradient_checkpointing") and hasattr(m, "self_attn"):
+            if type(m) in layer_types:
                 has_decoder = True
                 if m.gradient_checkpointing:
                     return False

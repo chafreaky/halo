@@ -337,6 +337,12 @@ class InklingRetainedLayersCallback(TrainerCallback):
             layer = ref()
             if not self.active or kwargs or layer is None:
                 return original(function, *inputs, **kwargs)
+            if self.phase == "retain":
+                index = len(self.calls)
+                self.calls.append(None)
+                if index in self.admitted:
+                    return function(*inputs)
+                return original(function, *inputs, **kwargs)
             signature = _signature(layer, function, inputs)
             index = len(self.calls)
             self.calls.append(signature)
@@ -476,7 +482,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
                         len(self.verified),
                     )
             elif self.phase == "retain":
-                reused = sum(frame.reused for frame in self.frames)
+                reused = len(self.admitted)
                 if reused != self.last_count:
                     logger.info(
                         "Inkling reentrant tape reused %d of %d decoder invocations at step %d",
