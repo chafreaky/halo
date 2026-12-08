@@ -6,6 +6,8 @@ axes Inkling 2 refuses are refused for it by name."""
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import re
 from types import SimpleNamespace
 
@@ -26,6 +28,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
 from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
+from halo.models.families import inkling2
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
 from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
@@ -347,3 +350,57 @@ def test_the_message_query_fan_in_matches_transformers():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32, torch.float64))
+def test_expert_activation_fallback_preserves_softcap_hooks_and_gradients(dtype):
+    module = loop_modeling.Inkling2LoopSoftcappedSwiGLU(SimpleNamespace(mlp_gate_softcap=2.5, mlp_up_softcap=7.0))
+    paired = torch.linspace(-20, 20, 178, dtype=dtype).view(2, 89).T.requires_grad_()
+    gate, up = paired.unbind(-1)
+    with module.gate_softcap.register_forward_hook(lambda layer, args, out: out + 0.25):
+        ref = type(module).forward.__wrapped__(module, gate, up)
+        actual = module(gate, up)
+    (expected_grad,) = torch.autograd.grad(ref.sum(), paired, retain_graph=True)
+    (grad,) = torch.autograd.grad(actual.sum(), paired)
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close(grad, expected_grad, rtol=0, atol=0)
+
+def test_expert_caps_preserve_instrumentation_installed_before_import(monkeypatch):
+    cap_cls = loop_modeling.Inkling2LoopSoftcap
+    original = cap_cls.forward
+
+    @functools.wraps(original)
+    def plus_one(self, value):
+        return original(self, value) + 1
+
+    monkeypatch.setattr(cap_cls, "forward", plus_one)
+    # Load a fresh copy while the HF wrapper is installed; leave the suite's previously imported module intact.
+    spec = importlib.util.spec_from_file_location("isolated_inkling2", inkling2.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    activation = loop_modeling.Inkling2LoopSoftcappedSwiGLU(SimpleNamespace(mlp_gate_softcap=4, mlp_up_softcap=25))
+    assert fresh._expert_caps(activation) is None
+    zeros = torch.zeros(2, 5)
+    torch.testing.assert_close(activation(zeros, zeros), torch.full_like(zeros, 0.5))
+
+def test_expert_warmup_skips_replaced_and_trainable_caps(monkeypatch):
+    config = SimpleNamespace(model_type="inkling2_loop", mlp_gate_softcap=2.5, mlp_up_softcap=7.0)
+    replaced, trainable, hooked, compiled, stock = (
+        loop_modeling.Inkling2LoopSoftcappedSwiGLU(config) for _ in range(5)
+    )
+    replaced.gate_softcap = torch.nn.Identity()
+    trainable.up_softcap.softcap = torch.nn.Parameter(torch.ones(2))  # float() would raise
+    hooked.gate_softcap.register_forward_hook(lambda module, args, value: value.square())
+    compiled.up_softcap.compile(backend="eager")
+    model = torch.nn.ModuleList([replaced, trainable, hooked, compiled])
+    model.config = config
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(model, "parameters", lambda: iter([SimpleNamespace(is_cuda=True, device=device)]))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    warmed = []
+    monkeypatch.setattr(inkling2, "warm_softcapped_swiglu", lambda device, caps: warmed.append((device, caps)))
+    inkling2._warm_expert_activation(model)
+    assert not warmed
+    model.append(stock)
+    inkling2._warm_expert_activation(model)
+    assert warmed == [(device, (2.5, 7.0))]

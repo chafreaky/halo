@@ -13,9 +13,13 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.softcapped_swiglu import SUPPORTED_DTYPES as SWIGLU_DTYPES
+from halo.kernels.softcapped_swiglu import SoftcappedSwiGLU, warm_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -26,6 +30,80 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+
+_EXPERT_SOFTCAP_FORWARDS = {
+    cls: cls.forward
+    for cls in (inkling2_modeling.Inkling2Softcap, inkling2_loop_modeling.Inkling2LoopSoftcap)
+    if not hasattr(cls.forward, "__wrapped__")
+    and cls.forward.__module__ == cls.__module__
+    and cls.forward.__qualname__ == f"{cls.__qualname__}.forward"
+}
+
+
+def _has_softcap_hooks(cap):
+    hooks = nn.modules.module
+    return (
+        cap._forward_hooks
+        or cap._forward_pre_hooks
+        or cap._backward_hooks
+        or cap._backward_pre_hooks
+        or hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+    )
+
+
+def _expert_caps(activation):
+    for cap in (activation.gate_softcap, activation.up_softcap):
+        original = _EXPERT_SOFTCAP_FORWARDS.get(type(cap))
+        if (
+            original is None
+            or getattr(cap.forward, "__func__", None) is not original
+            or cap._compiled_call_impl is not None
+            or type(cap.softcap) not in (int, float)
+            or cap.softcap == 0
+            or _has_softcap_hooks(cap)
+        ):
+            return None
+    return float(activation.gate_softcap.softcap), float(activation.up_softcap.softcap)
+
+
+def _expert_activation_forward(upstream):
+    @functools.wraps(upstream)
+    def forward(self, gate, up):
+        if (
+            type(gate) is torch.Tensor
+            and type(up) is torch.Tensor
+            and gate.is_cuda
+            and gate.dtype in SWIGLU_DTYPES
+            and up.dtype == gate.dtype
+            and up.device == gate.device
+            and gate.ndim == 2
+            and up.shape == gate.shape
+            and gate.stride(-1) == up.stride(-1) == 1
+            and not torch._C._are_functorch_transforms_active()
+            and (caps := _expert_caps(self)) is not None
+        ):
+            return SoftcappedSwiGLU.apply(gate, up, caps)
+        return upstream(self, gate, up)
+
+    return forward
+
+
+def _warm_expert_activation(model: nn.Module) -> None:
+    """Compile on the local CUDA devices of Inkling models carrying a native softcapped expert activation."""
+    if not torch.cuda.is_available() or not model_type_matches(getattr(model, "config", None), "inkling2"):
+        return
+    activation_classes = (
+        inkling2_modeling.Inkling2SoftcappedSwiGLU,
+        inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,
+    )
+    for module in model.modules():
+        if type(module) in activation_classes and (caps := _expert_caps(module)) is not None:
+            for device in {p.device for p in model.parameters() if p.is_cuda}:
+                warm_softcapped_swiglu(device, caps)
+            return
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -310,6 +388,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    activation = cls("SoftcappedSwiGLU")
+    verify_upstream_parameters(activation.forward, ("self", "gate", "up"), "_expert_activation_forward")
+    patch_layer_forward(activation, _expert_activation_forward(activation.forward))
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -327,6 +408,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(_warm_expert_activation)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
