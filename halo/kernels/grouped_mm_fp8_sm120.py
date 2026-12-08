@@ -468,7 +468,7 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     """Quantize frozen 3D BF16 MoE expert weights to FP8 in-place on SM120, freeing half their VRAM."""
     if not FUSE_FP8_EXPERTS or not torch.cuda.is_available():
         return 0
-    use_mxfp4_bwd = env_flag("HALO_INKLING_MXFP4_BWD", False)
+    use_mxfp4_bwd = env_flag("HALO_INKLING_MXFP4_BWD", True)
     if use_mxfp4_bwd:
         from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
 
