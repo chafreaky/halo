@@ -1,0 +1,15 @@
+{
+  "cpu_tests_passed": 102,
+  "regression_details": [
+    "[Rank 0] Relative L2 input-gradient difference 0.005000",
+    "[Rank 0] Relative L2 input-gradient difference 0.005000",
+    "[Rank 0] 12 message reads at 256 tokens retained 226,615,296 and 122,783,744 CUDA bytes.",
+    "[Rank 0] The 12 decoder checkpoints retained 122,784,256 and 9,538,048 CUDA bytes; one dense message occupies 9,437,184. Ordinary and candidate checkpoint input shapes: {((1, 256, 2304), (1, 256, 1, 2304), (1, 256, 4, 2304))}, {((1, 256, 2304), (1, 256, 1, 2304), (1, 256, 4, 2), (1, 256, 2, 2304))}."
+  ],
+  "outcome": "fits",
+  "tokens_per_second": 1815.3060737997612,
+  "allocated_gib": 82.2376766204834,
+  "reserved_gib": 83.7421875,
+  "first_loss": 0.8981103897094727,
+  "final_loss": 0.8875741362571716
+}

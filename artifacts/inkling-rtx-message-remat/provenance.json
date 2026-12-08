@@ -1,0 +1,14 @@
+{
+  "account": "chafik-boukhalfa-72581",
+  "action": "measure",
+  "base_commit": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "competition_baseline": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_commit": "fc025cf63060da823a72e24ee2703c1387235227",
+  "candidate_bundle_prerequisite": "d18283633f241412d888c2d9a3c3858698be38bd",
+  "candidate_bundle_sha256": "8db43c2c0291e0cb04a1b000ed2ae21350540f9f2b8f55d638c961c8c5200335",
+  "candidate_bundle_bytes": 5551171,
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "max_containers": 1,
+  "classification": "unpaired_25_step_measurements"
+}
