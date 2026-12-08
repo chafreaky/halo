@@ -36,6 +36,13 @@ def _run(gradient, tanh_values, labels, divisor, normalization_scale, weight, fu
     return entropy, prediction, gradient, hidden_gradient
 
 
+def _assert_parity(gradient, tanh_values, labels, divisor, normalization_scale, weight):
+    baseline = _run(gradient.clone(), tanh_values.clone(), labels, divisor, normalization_scale, weight, False)
+    fused = _run(gradient.clone(), tanh_values.clone(), labels, divisor, normalization_scale, weight, True)
+    for got, want in zip(fused, baseline, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, default=128, help="One official chunk (8 chunks for seq=1024).")
@@ -55,15 +62,26 @@ def main():
     gradient = torch.randn_like(tanh) / args.vocab
     gradient[labels == -100] = float("nan")
     tanh[labels == -100] = float("nan")
-    divisor = torch.tensor(1.0, device=device)
+    divisor = torch.tensor(3.5, device=device)
     normalization_scale = torch.tensor(1 / max(1, int((labels != -100).sum())), device=device)
-
-    baseline = _run(gradient.clone(), tanh.clone(), labels, divisor, normalization_scale, weight, False)
-    fused = _run(gradient.clone(), tanh.clone(), labels, divisor, normalization_scale, weight, True)
-    torch.testing.assert_close(fused[0], baseline[0], rtol=0, atol=0)
-    torch.testing.assert_close(fused[1], baseline[1], rtol=0, atol=0)
-    torch.testing.assert_close(fused[2], baseline[2], rtol=0, atol=0)
-    torch.testing.assert_close(fused[3], baseline[3], rtol=0, atol=0)
+    _assert_parity(gradient, tanh, labels, divisor, normalization_scale, weight)
+    ignored_labels = torch.full_like(labels, -100)
+    ignored_gradient = torch.full_like(gradient, float("nan"))
+    ignored_tanh = torch.full_like(tanh, float("nan"))
+    _assert_parity(
+        ignored_gradient,
+        ignored_tanh,
+        ignored_labels,
+        divisor,
+        torch.tensor(0.25, device=device),
+        weight,
+    )
+    zero_denominator = torch.tensor(0.0, device=device)
+    zero_scale = torch.ones_like(zero_denominator) / zero_denominator
+    _assert_parity(ignored_gradient, ignored_tanh, ignored_labels, divisor, zero_scale, weight)
+    _assert_parity(
+        ignored_gradient, ignored_tanh, ignored_labels, divisor, torch.tensor(float("nan"), device=device), weight
+    )
 
     def measure(use_fused):
         start = torch.cuda.Event(enable_timing=True)

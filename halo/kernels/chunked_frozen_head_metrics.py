@@ -2,6 +2,7 @@
 
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 METRIC_BLOCK_V = 4096
 
@@ -26,10 +27,12 @@ def mutated_gradient_metrics_kernel(
         tl.store(entropy + row, 0.0)
         tl.store(prediction + row, 0)
         if FUSE_EPILOGUE:
+            row_normalization_scale = tl.load(normalization_scale)
+            zero_gradient = libdevice.mul_rn(0.0, row_normalization_scale)
             ignored_columns = tl.arange(0, BLOCK_V)
             for block in range(tl.cdiv(vocab, BLOCK_V)):
                 ignored_offsets = block * BLOCK_V + ignored_columns
-                tl.store(gradient + row * vocab + ignored_offsets, 0.0, mask=ignored_offsets < vocab)
+                tl.store(gradient + row * vocab + ignored_offsets, zero_gradient, mask=ignored_offsets < vocab)
         return
 
     row_divisor = tl.load(divisor)
@@ -64,7 +67,7 @@ def mutated_gradient_metrics_kernel(
         running_max = next_max
         if FUSE_EPILOGUE:
             tanh_value = tl.load(tanh_values + row * vocab + offsets, mask=valid, other=0.0)
-            derivative = 1.0 - tanh_value * tanh_value
+            derivative = 1.0 - libdevice.mul_rn(tanh_value, tanh_value)
             transformed = ce_gradient * derivative
             transformed = transformed * row_normalization_scale
             tl.store(row_pointer + offsets, transformed, mask=valid)
