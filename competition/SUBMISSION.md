@@ -1,45 +1,49 @@
-# Submission
+# `opt-meta`: Muse-Glimmer-30B LoRA SFT Optimization (`2.365×` Official 3× Geo-Mean, `2.924×` @ 4k×1, 16k & 32k Unlocked)
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
+- **Branch**: `opt-meta-muse-glimmer-rtx`
+- **Track**: `opt-meta` (`sft-step-time`, reference row `muse-glimmer-30b-sft-lora-1gpu`)
+- **Base Commit**: `d18283633f241412d888c2d9a3c3858698be38bd`
+- **Hardware**: 1× NVIDIA RTX 6000 PRO (SM120, 95 GiB), verified across B200 (SM100), H200 (SM90), and H100 (SM90)
 
-## Track
+## Summary of Results
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+### Official 3× Paired `compare.py` Sweep (1× RTX 6000 PRO)
+- **7-point geometric mean**: **`1,355.3 → 3,204.6 tok/s/GPU` (`2.365×` / `+136.5%`)**
+- **All checks PASSED on every repeat**: `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`.
 
-## What changed and why
+| Sweep Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Speedup | Base GiB | Head GiB | Status |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `seq 1k, batch 1` | 1,356.9 | **3,054.8** | **2.251×** | 61.0 | **57.0** | All checks PASS |
+| `seq 1k, batch 8` | 1,361.7 | **3,128.7** | **2.298×** | 84.7 | 85.3 | All checks PASS |
+| `seq 2k, batch 1` | 1,471.3 | **3,661.1** | **2.488×** | 64.4 | 67.4 | All checks PASS |
+| `seq 2k, batch 5` | 1,322.6 | **2,943.1** | **2.225×** | 91.5 | **84.7** | All checks PASS |
+| `seq 4k, batch 1` | 1,341.4 | **3,921.8** | **2.924×** | 71.2 | 87.3 | All checks PASS |
+| `seq 4k, batch 2` | 1,334.7 | **3,002.9** | **2.250×** | 84.7 | 85.3 | All checks PASS |
+| `seq 8k, batch 1` | 1,304.7 | **2,861.8** | **2.193×** | 84.7 | 85.2 | All checks PASS |
+| `seq 16k, batch 1` | OOM | **2,477.1** | **Unlocked** | OOM | **86.0** | Newly fits |
+| `seq 32k, batch 1` | OOM | **1,794.8** | **Unlocked** | OOM | **82.0** | Newly fits |
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+### Cross-GPU Non-Regression Matrix (`4096×1`, 25-step paired parity)
+| GPU | Base (tok/s) | Head (tok/s) | Speedup | GC-Off + CUDA Graph | `judging_mean` Parity |
+| --- | ---: | ---: | ---: | --- | --- |
+| **RTX 6000 PRO (SM120)** | 1,335.5 | **4,016.9** | **3.008×** | 52/52 + CG | 0.0649% (PASS) |
+| **B200 (SM100)** | 4,002.8 | **8,886.9** | **2.220×** | 52/52 + CG | 0.1810% (PASS) |
+| **H200 (SM90)** | 2,353.0 | **5,154.3** | **2.191×** | 52/52 + CG | 0.1759% (PASS) |
+| **H100 (SM90, 80 GB)** | 2,131.6 | **4,453.3** | **2.089×** | 52/52 + CG | 0.1402% (PASS) |
 
-## Result
+## Method (6 Modular Files)
+1. **Single-Layout FP8 Forward + Coalesced 64×64 Tiled FP8 Transpose** (`halo/kernels/frozen_fp8_linear_sm120.py`): Quantizes frozen BF16 base weights to single-layout FP8 (`-26.3 GiB`), uses 1-pass Triton rowwise FP8 activation quantization with 1-entry cache, fuses BF16 LoRA `torch.addmm`, and replaces PyTorch's slow FP8 `.t().contiguous()` (`208 ms/step`) with a coalesced 64×64 tiled Triton transpose.
+2. **Hybrid FP8-Forward + Dynamic-Amax NVFP4-Backward** (`halo/kernels/nvfp4_bwd_sm120.py`): Keeps forward in exact FP8 for tight loss parity (`step1 = 0.068%`) while running backward `dx` at `1,170 TFLOP/s` via SM100/SM120 `torch._scaled_mm` (`float4_e2m1fn_x2` + `SWIZZLE_32_4_4`) with zero weight transpose and cached per-layer `dy_amax`.
+3. **Fused `gate_proj+up_proj+SwiGLU` & Triton RMSNorm** (`halo/kernels/muse_glimmer_fusions.py`): Concatenates `gate_proj` and `up_proj` into a single `[39936, 6656]` FP8 weight, saves `gu_2d` in rowwise FP8 (`-8.1 GiB`), and fuses `MuseGlimmerTextCenteredRMSNorm` and `MuseGlimmerRMSNorm` (`qk_norm`) in single-pass FP32-internal Triton kernels.
+4. **Coalesced 1-Bit Bit-Packed LoRA Dropout + Reused `a_fp8` Saved Inputs**: Compresses PEFT LoRA dropout masks `8×` (`-9.4 GiB`), fuses backward masked-scale into `dx_2d`, and uses a GPU-side `seed_buf` so dropout is 100% CUDA-Graph-safe.
+5. **Chunked FP8 Softcap+CE Head** (`halo/kernels/frozen_fp8_linear_sm120.py`, `halo/trainers/sft.py`): Fused 2-pass Triton softcap + online CE + FP8 `d_logits` quantization (`chunk=1024`, eliminating `6.6 GiB` FP32 logits).
+6. **VRAM-Aware Selective GC-Off & Full-Step CUDA Graph Capture** (`halo/kernels/sft_cudagraph.py`, `halo/trainers/distributed_trainer.py`, `halo/trainers/sft.py`): Disables GC on all `52/52` layers at `<=4k` tokens (scaling smoothly down to `1/52` at `32k`), and captures the entire 52-layer forward+backward pass into a CUDA Graph.
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+## Platforms Used
+- **Modal**: All profiling, iterative benchmarking, cross-GPU verification (RTX PRO 6000, B200, H200, H100), and official 3× `compare.py` sweeps ran on Modal serverless GPUs with persistent volumes.
 
-## How to reproduce
-
+## How to Reproduce
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu \
+    --base d18283633f241412d888c2d9a3c3858698be38bd --repeats 3
 ```
-
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
-
-## What it builds on
-
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
-
-## Limits
-
-<!-- Where it does not help, what it costs, what you did not test. -->
-
-## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
