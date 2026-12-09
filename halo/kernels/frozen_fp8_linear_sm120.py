@@ -169,6 +169,9 @@ def _clear_quant_cache() -> None:
         _LAST_QUANT_VAL = None
 
 
+clear_quant_cache = _clear_quant_cache
+
+
 class _FrozenSingleFP8Linear(torch.autograd.Function):
     """Single-layout per-tensor FP8 frozen linear: 1 byte/param VRAM, 800 TF/s fwd & bwd."""
 
@@ -217,15 +220,29 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
         return dx_2d.reshape(*orig_shape), None, None, None, None
 
 
-_DROPOUT_SEED = 0
+_DROPOUT_SEED_OFFSET = 0
+_DROPOUT_SEED_BUFS: dict[int, torch.Tensor] = {}
 
 
-def _next_dropout_seed() -> int:
-    global _DROPOUT_SEED
-    if _DROPOUT_SEED == 0:
-        _DROPOUT_SEED = int(torch.initial_seed() & 0x7FFFFFFF) or 1337
-    _DROPOUT_SEED = (_DROPOUT_SEED + 1) & 0x7FFFFFFF
-    return _DROPOUT_SEED
+def _get_dropout_seed_buf(device: torch.device) -> torch.Tensor:
+    idx = device.index or 0
+    buf = _DROPOUT_SEED_BUFS.get(idx)
+    if buf is None:
+        init_seed = int(torch.initial_seed() & 0x3FFFFFFF) or 1337
+        buf = torch.tensor([init_seed], device=device, dtype=torch.int32)
+        _DROPOUT_SEED_BUFS[idx] = buf
+    return buf
+
+
+def advance_dropout_seed(device: torch.device) -> None:
+    """Advance GPU-side dropout seed in-place (CUDA Graph safe, zero CPU sync)."""
+    _get_dropout_seed_buf(device).add_(1009)
+
+
+def _next_dropout_seed_offset() -> int:
+    global _DROPOUT_SEED_OFFSET
+    _DROPOUT_SEED_OFFSET = (_DROPOUT_SEED_OFFSET + 1) & 0x3FFFFFFF
+    return _DROPOUT_SEED_OFFSET
 
 
 @triton.jit
@@ -233,15 +250,17 @@ def _bitpack_dropout_fwd_kernel(
     x_ptr,
     out_ptr,
     mask_ptr,
+    seed_ptr,
     n_elems,
     p,
     inv_keep,
-    seed,
+    seed_offset,
     BLOCK_BYTES: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     tid = tl.arange(0, BLOCK_BYTES)
     tile_base = pid * (BLOCK_BYTES * 8)
+    seed = tl.load(seed_ptr) + seed_offset
     packed = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
     for b in tl.static_range(8):
         offs = tile_base + b * BLOCK_BYTES + tid
@@ -288,8 +307,18 @@ def bitpack_dropout_fwd(x_2d: torch.Tensor, p: float) -> tuple[torch.Tensor, tor
     n_tiles = triton.cdiv(n_elems, block_bytes * 8)
     out = torch.empty_like(x_2d)
     mask = torch.empty((n_tiles * block_bytes,), device=x_2d.device, dtype=torch.uint8)
+    seed_buf = _get_dropout_seed_buf(x_2d.device)
     _bitpack_dropout_fwd_kernel[(n_tiles,)](
-        x_2d, out, mask, n_elems, float(p), float(1.0 / (1.0 - p)), _next_dropout_seed(), BLOCK_BYTES=block_bytes, num_warps=4
+        x_2d,
+        out,
+        mask,
+        seed_buf,
+        n_elems,
+        float(p),
+        float(1.0 / (1.0 - p)),
+        _next_dropout_seed_offset(),
+        BLOCK_BYTES=block_bytes,
+        num_warps=4,
     )
     return out, mask
 

@@ -210,6 +210,22 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
         self.add_callback(_SM120FP8LoRACallback())
 
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        cg_runner = getattr(self, "_sft_cudagraph", None)
+        if cg_runner is None:
+            from halo.kernels.sft_cudagraph import SFTCUDAGraphRunner  # noqa: PLC0415
+
+            cg_runner = SFTCUDAGraphRunner()
+            self._sft_cudagraph = cg_runner
+        if not cg_runner.disabled:
+            prepared = self._prepare_inputs(inputs)
+            loss = cg_runner.step(self, model, prepared, num_items_in_batch=num_items_in_batch)
+            if loss is not None:
+                self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+                self._accumulate_attention_flops(inputs)
+                return loss
+        return super().training_step(model, inputs, num_items_in_batch)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
