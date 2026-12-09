@@ -141,10 +141,12 @@ class _SM120FP8LoRACallback(TrainerCallback):
         )
 
         tokens = int(getattr(args, "max_length", 4096) or 4096) * int(args.per_device_train_batch_size)
+        save_bf16_act = False
         if model_type == "qwen3":
             import halo.kernels.frozen_fp8_linear_sm120 as _fp8_mod  # noqa: PLC0415
 
-            _fp8_mod.SAVE_BF16_LORA_ACT = tokens <= 16384
+            save_bf16_act = tokens <= 8192
+            _fp8_mod.SAVE_BF16_LORA_ACT = save_bf16_act
         if model_type == "muse_glimmer" and tokens > 32768:
             # For >32K tokens (e.g., 64K max-batch), skip extra 13.9 GiB NVFP4 backward weights to maximize headroom.
             import halo.kernels.nvfp4_bwd_sm120 as _nvfp4_mod  # noqa: PLC0415
@@ -169,8 +171,8 @@ class _SM120FP8LoRACallback(TrainerCallback):
         from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_available  # noqa: PLC0415
 
         if model_type == "qwen3":
-            fixed_overhead_gib = 4.0 + 1.5 * scale_4k
-            extra_per_layer_gib = 0.26 * scale_4k
+            fixed_overhead_gib = 5.0 + 1.8 * scale_4k
+            extra_per_layer_gib = (0.58 if save_bf16_act else 0.38) * scale_4k
         elif nvfp4_bwd_available():
             fixed_overhead_gib = 5.5 + 4.14 * scale_4k
             extra_per_layer_gib = 0.78 * scale_4k
