@@ -239,22 +239,35 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             labels is not None
             and self.label_smoother is None
             and self.compute_loss_func is None
-            and not self.args.use_liger_kernel
             and not self.LOSS_READS_LOGITS
             and inputs.get("pixel_values") is None
-            and getattr(getattr(base_transformers_model(model), "config", None), "model_type", None) == "muse_glimmer"
+            and getattr(getattr(base_transformers_model(model), "config", None), "model_type", None)
+            in ("muse_glimmer", "qwen3")
         ):
-            from halo.kernels.frozen_fp8_linear_sm120 import chunked_frozen_head_ce_fp8  # noqa: PLC0415
-            from halo.models.head_transform import MuseHeadTransform  # noqa: PLC0415
+            from halo.kernels.frozen_fp8_linear_sm120 import (  # noqa: PLC0415
+                chunked_frozen_head_ce_fp8,
+                has_fp8_head_meta,
+            )
 
             base_model = base_transformers_model(model)
+            model_type = getattr(getattr(base_model, "config", None), "model_type", None)
             lm_head = getattr(base_model, "lm_head", None)
-            if lm_head is not None and getattr(lm_head.weight, "dtype", None) == torch.float8_e4m3fn:
+            if lm_head is not None and (
+                getattr(lm_head.weight, "dtype", None) == torch.float8_e4m3fn or has_fp8_head_meta(lm_head.weight)
+            ):
                 fwd_inputs = {k: v for k, v in inputs.items() if k not in ("labels", "num_items_in_batch")}
                 base_out = base_model.model(**fwd_inputs, return_dict=True)
                 hidden = base_out.last_hidden_state[:, :-1]
                 shift_labels = labels[:, 1:]
-                head_tf = MuseHeadTransform.transform(base_model.config)
+                if model_type == "muse_glimmer":
+                    from halo.models.head_transform import MuseHeadTransform  # noqa: PLC0415
+
+                    head_tf = MuseHeadTransform.transform(base_model.config)
+                    logit_scale = head_tf.logit_scale if head_tf.logit_scale is not None else 1.0
+                    softcap = head_tf.softcap
+                else:
+                    logit_scale = 1.0
+                    softcap = None
                 denom = (
                     torch.as_tensor(num_items_in_batch, device=hidden.device, dtype=torch.float32)
                     if num_items_in_batch is not None
@@ -264,8 +277,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     hidden,
                     lm_head.weight,
                     shift_labels,
-                    logit_scale=head_tf.logit_scale if head_tf.logit_scale is not None else 1.0,
-                    softcap=head_tf.softcap,
+                    logit_scale=logit_scale,
+                    softcap=softcap,
                     loss_denominator=denom,
                     chunk_size=1024,
                 )

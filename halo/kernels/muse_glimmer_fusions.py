@@ -23,6 +23,7 @@ from halo.kernels.frozen_fp8_linear_sm120 import (
     dequant_fp8_bitpack_masked_bf16,
     dequant_row_fp8_bf16,
     quant_row_fp8,
+    quant_row_fp8_scaled,
     transpose_fp8_contiguous,
 )
 
@@ -327,6 +328,7 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             mask_u,
             h_u,
             w_gu_fp8,
+            scale_fwd,
             scale_bwd,
             la_g_bf16,
             lb_g_bf16,
@@ -357,6 +359,7 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             mask_u,
             h_u,
             w_gu_fp8,
+            scale_fwd,
             scale_bwd,
             la_g_bf16,
             lb_g_bf16,
@@ -450,7 +453,7 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
                     else:
                         torch.addmm(dx_2d, dh_u, la_u_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             else:
-                d_gu_fp8, d_gu_s = quant_row_fp8(d_gu_2d)
+                d_gu_fp8, d_gu_s = quant_row_fp8_scaled(d_gu_2d, scale_fwd.squeeze(0))
                 w_t_rm = transpose_fp8_contiguous(w_gu_fp8)
                 dx_2d = torch._scaled_mm(
                     d_gu_fp8, w_t_rm.t(), scale_a=d_gu_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
@@ -517,12 +520,12 @@ def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
 
             w_cat = torch.cat([wg.data, wu.data], dim=0)
             nvfp4_bwd = pack_weight_bwd_nvfp4(w_cat)
-            scale_s = (w_cat.abs().amax().float() / 448.0).clamp_min(1e-12)
-            w_gu_fp8 = (w_cat.float() / scale_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            scale_row = (w_cat.abs().amax(dim=1).float() / 448.0).clamp_min(1e-12)
+            w_gu_fp8 = (w_cat.float() / scale_row[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
             if nvfp4_bwd is not None:
                 w_gu_fp8._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
-            scale_fwd = scale_s.expand(1, 2 * i_dim).contiguous()
-            scale_bwd = scale_s.expand(1, h_dim).contiguous()
+            scale_fwd = scale_row.view(1, 2 * i_dim).contiguous()
+            scale_bwd = torch.ones((1, h_dim), device=wg.device, dtype=torch.float32)
             del w_cat
             wg.data = torch.empty(0, device=wg.device, dtype=torch.float8_e4m3fn)
             wu.data = torch.empty(0, device=wu.device, dtype=torch.float8_e4m3fn)
