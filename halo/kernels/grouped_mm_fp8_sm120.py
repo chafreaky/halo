@@ -479,9 +479,11 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     moe_modules = [m for m in model.modules() if hasattr(m, "_expert_base_proj")]
     n_moe = len(moe_modules)
     edge_fp8 = max(1, n_moe // 6)
+    nvfp4_edge = min(2, n_moe // 4)
     quantized = 0
     freed_bytes = 0
     for moe_idx, module in enumerate(moe_modules):
+        allow_nvfp4 = use_nvfp4_fwd and (nvfp4_edge <= moe_idx < n_moe - nvfp4_edge)
         allow_mxfp4_gu = (not use_nvfp4_fwd) and use_mxfp4_gu_fwd and (edge_fp8 <= moe_idx < n_moe - edge_fp8)
         for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
             param = getattr(module, attr, None)
@@ -499,7 +501,7 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                 E, K, N = w.shape
                 scales = (w.abs().amax(dim=(1, 2)).float() / _FP8_MAX).clamp_min(1e-12).contiguous()
                 fwd_q = fwd_s = nv_q = nv_s = nv_gs = bwd_q = bwd_s = None
-                if use_nvfp4_fwd and attr in ("gate_up_proj", "down_proj") and K % 128 == 0 and N % 128 == 0:
+                if allow_nvfp4 and attr in ("gate_up_proj", "down_proj") and K % 128 == 0 and N % 128 == 0:
                     w_fwd_t = w.transpose(1, 2).contiguous()
                     nv_q, nv_s, nv_gs = quant_nvfp4_weights_3d(w_fwd_t)
                     del w_fwd_t
