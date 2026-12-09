@@ -146,9 +146,13 @@ class _FrozenFP8LoRALinear(torch.autograd.Function):
             bias=bias,
             out_dtype=torch.bfloat16,
         )
-        h_2d = F.linear(x_2d, lora_a_w)
-        torch.addmm(out_2d, h_2d, lora_b_w.t(), beta=1.0, alpha=scaling, out=out_2d)
-        ctx.save_for_backward(x_2d, h_2d, w_fp8_t, scale_in, lora_a_w, lora_b_w)
+        lora_a_bf16 = lora_a_w if lora_a_w.dtype == torch.bfloat16 else lora_a_w.to(torch.bfloat16)
+        lora_b_bf16 = lora_b_w if lora_b_w.dtype == torch.bfloat16 else lora_b_w.to(torch.bfloat16)
+        h_2d = F.linear(x_2d, lora_a_bf16)
+        torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
+        ctx.save_for_backward(x_2d, h_2d, w_fp8_t, scale_in, lora_a_bf16, lora_b_bf16)
+        ctx.lora_a_dtype = lora_a_w.dtype
+        ctx.lora_b_dtype = lora_b_w.dtype
         ctx.scaling = scaling
         ctx.orig_shape = orig_shape
         return out_2d.reshape(*orig_shape[:-1], n_size)
@@ -159,7 +163,7 @@ class _FrozenFP8LoRALinear(torch.autograd.Function):
         if _LAST_QUANT_VAL is not None:
             _LAST_QUANT_KEY = None
             _LAST_QUANT_VAL = None
-        x_2d, h_2d, w_fp8_t, scale_in, lora_a_w, lora_b_w = ctx.saved_tensors
+        x_2d, h_2d, w_fp8_t, scale_in, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
         scaling = ctx.scaling
         orig_shape = ctx.orig_shape
         n_size = grad_output.shape[-1]
@@ -171,12 +175,18 @@ class _FrozenFP8LoRALinear(torch.autograd.Function):
             d_lora_b = torch.mm(dy_2d.t(), h_2d)
             if scaling != 1.0:
                 d_lora_b.mul_(scaling)
+            if d_lora_b.dtype != ctx.lora_b_dtype:
+                d_lora_b = d_lora_b.to(ctx.lora_b_dtype)
 
-        dh_2d = torch.mm(dy_2d, lora_b_w)
+        dh_2d = torch.mm(dy_2d, lora_b_bf16)
         if scaling != 1.0:
             dh_2d.mul_(scaling)
 
-        d_lora_a = torch.mm(dh_2d.t(), x_2d) if ctx.needs_input_grad[6] else None
+        d_lora_a = None
+        if ctx.needs_input_grad[6]:
+            d_lora_a = torch.mm(dh_2d.t(), x_2d)
+            if d_lora_a.dtype != ctx.lora_a_dtype:
+                d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
 
         dx = None
         if ctx.needs_input_grad[0]:
@@ -188,10 +198,75 @@ class _FrozenFP8LoRALinear(torch.autograd.Function):
                 scale_b=scale_in,
                 out_dtype=torch.bfloat16,
             )
-            torch.addmm(dx_2d, dh_2d, lora_a_w, beta=1.0, alpha=1.0, out=dx_2d)
+            torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             dx = dx_2d.reshape(*orig_shape[:-1], k_size)
 
         return dx, None, None, None, None, None, d_lora_a, d_lora_b, None
+
+
+class _FrozenBF16LoRALinear(torch.autograd.Function):
+    """Fused frozen BF16 base linear + BF16-cast LoRA (eliminates FP32 activation casts & adds)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_bf16: torch.Tensor,
+        bias: torch.Tensor | None,
+        lora_a_w: torch.Tensor,
+        lora_b_w: torch.Tensor,
+        scaling: float,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        k_size = orig_shape[-1]
+        n_size = w_bf16.shape[0]
+        x_2d = x.reshape(-1, k_size)
+        out_2d = F.linear(x_2d, w_bf16, bias)
+        lora_a_bf16 = lora_a_w if lora_a_w.dtype == torch.bfloat16 else lora_a_w.to(torch.bfloat16)
+        lora_b_bf16 = lora_b_w if lora_b_w.dtype == torch.bfloat16 else lora_b_w.to(torch.bfloat16)
+        h_2d = F.linear(x_2d, lora_a_bf16)
+        torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
+        ctx.save_for_backward(x_2d, h_2d, w_bf16, lora_a_bf16, lora_b_bf16)
+        ctx.lora_a_dtype = lora_a_w.dtype
+        ctx.lora_b_dtype = lora_b_w.dtype
+        ctx.scaling = scaling
+        ctx.orig_shape = orig_shape
+        return out_2d.reshape(*orig_shape[:-1], n_size)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x_2d, h_2d, w_bf16, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+        scaling = ctx.scaling
+        orig_shape = ctx.orig_shape
+        n_size = grad_output.shape[-1]
+        k_size = orig_shape[-1]
+        dy_2d = grad_output.reshape(-1, n_size)
+
+        d_lora_b = None
+        if ctx.needs_input_grad[4]:
+            d_lora_b = torch.mm(dy_2d.t(), h_2d)
+            if scaling != 1.0:
+                d_lora_b.mul_(scaling)
+            if d_lora_b.dtype != ctx.lora_b_dtype:
+                d_lora_b = d_lora_b.to(ctx.lora_b_dtype)
+
+        dh_2d = torch.mm(dy_2d, lora_b_bf16)
+        if scaling != 1.0:
+            dh_2d.mul_(scaling)
+
+        d_lora_a = None
+        if ctx.needs_input_grad[3]:
+            d_lora_a = torch.mm(dh_2d.t(), x_2d)
+            if d_lora_a.dtype != ctx.lora_a_dtype:
+                d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx_2d = torch.mm(dy_2d, w_bf16)
+            torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+            dx = dx_2d.reshape(*orig_shape[:-1], k_size)
+
+        return dx, None, None, d_lora_a, d_lora_b, None
 
 
 _ORIG_LINEAR_FORWARD = nn.Linear.forward
@@ -263,8 +338,7 @@ def _patch_peft_lora_linear_class(cls: type) -> None:
             adapter = self.active_adapters[0]
             if (
                 w is not None
-                and w.dtype == _FP8_DTYPE
-                and hasattr(w, "_halo_fp8_w_t")
+                and not w.requires_grad
                 and not hasattr(w, "_halo_fp8_w_pad")
                 and adapter in self.lora_A
                 and adapter in self.lora_B
@@ -278,22 +352,35 @@ def _patch_peft_lora_linear_class(cls: type) -> None:
                     and isinstance(lora_b, nn.Linear)
                     and lora_a.bias is None
                     and lora_b.bias is None
-                    and lora_a.weight.dtype == torch.bfloat16
-                    and lora_b.weight.dtype == torch.bfloat16
+                    and lora_a.weight.dtype in (torch.bfloat16, torch.float32)
+                    and lora_b.weight.dtype in (torch.bfloat16, torch.float32)
                     and (isinstance(drop, nn.Identity) or getattr(drop, "p", 1.0) == 0.0)
-                    and (x.numel() // x.shape[-1]) % 16 == 0
                 ):
-                    return _FrozenFP8LoRALinear.apply(
-                        x,
-                        w,
-                        w._halo_fp8_w_t,
-                        w._halo_fp8_scale_out,
-                        w._halo_fp8_scale_in,
-                        self.base_layer.bias,
-                        lora_a.weight,
-                        lora_b.weight,
-                        float(self.scaling[adapter]),
-                    )
+                    if (
+                        w.dtype == _FP8_DTYPE
+                        and hasattr(w, "_halo_fp8_w_t")
+                        and (x.numel() // x.shape[-1]) % 16 == 0
+                    ):
+                        return _FrozenFP8LoRALinear.apply(
+                            x,
+                            w,
+                            w._halo_fp8_w_t,
+                            w._halo_fp8_scale_out,
+                            w._halo_fp8_scale_in,
+                            self.base_layer.bias,
+                            lora_a.weight,
+                            lora_b.weight,
+                            float(self.scaling[adapter]),
+                        )
+                    if w.dtype == torch.bfloat16 and (self.base_layer.bias is None or not self.base_layer.bias.requires_grad):
+                        return _FrozenBF16LoRALinear.apply(
+                            x,
+                            w,
+                            self.base_layer.bias,
+                            lora_a.weight,
+                            lora_b.weight,
+                            float(self.scaling[adapter]),
+                        )
         return orig_forward(self, x, *args, **kwargs)
 
     cls.forward = _patched_lora_forward
