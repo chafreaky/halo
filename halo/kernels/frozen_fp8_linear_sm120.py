@@ -29,7 +29,7 @@ _FP8_MAX = 448.0
 
 _LAST_QUANT_KEY: tuple[int, tuple[int, ...], tuple[int, ...], int, int] | None = None
 _LAST_QUANT_VAL: tuple[torch.Tensor, torch.Tensor] | None = None
-_FP8_SINGLE_META: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_FP8_SINGLE_META: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
 @triton.jit
@@ -96,16 +96,23 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
     """Single-layout per-tensor FP8 frozen linear: 1 byte/param VRAM, 800 TF/s fwd & bwd."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, w_fp8: torch.Tensor, scale_w: torch.Tensor, bias: torch.Tensor | None):
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_fp8: torch.Tensor,
+        scale_fwd: torch.Tensor,
+        scale_bwd: torch.Tensor,
+        bias: torch.Tensor | None,
+    ):
         orig_shape = x.shape
         k_size = orig_shape[-1]
         n_size = w_fp8.shape[0]
         x_2d = x.reshape(-1, k_size)
         a_fp8, a_s = _cached_quant_row_fp8(x_2d)
         out_2d = torch._scaled_mm(
-            a_fp8, w_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_w, bias=bias, out_dtype=torch.bfloat16
+            a_fp8, w_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, bias=bias, out_dtype=torch.bfloat16
         )
-        ctx.save_for_backward(w_fp8, scale_w)
+        ctx.save_for_backward(w_fp8, scale_bwd)
         ctx.orig_shape = orig_shape
         return out_2d.reshape(*orig_shape[:-1], n_size)
 
@@ -113,17 +120,16 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         _clear_quant_cache()
         if not ctx.needs_input_grad[0]:
-            return None, None, None, None
-        w_fp8, scale_w = ctx.saved_tensors
+            return None, None, None, None, None
+        w_fp8, scale_bwd = ctx.saved_tensors
         orig_shape = ctx.orig_shape
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
         dy_fp8, dy_s = quant_row_fp8(dy_2d)
-        # Transpose single-layout [N, K] -> [K, N] row-major on the fly (~0.1 ms, saves 27 GiB VRAM!)
         w_t_rm = w_fp8.t().contiguous()
         dx_2d = torch._scaled_mm(
-            dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_w, out_dtype=torch.bfloat16
+            dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
         )
-        return dx_2d.reshape(*orig_shape), None, None, None
+        return dx_2d.reshape(*orig_shape), None, None, None, None
 
 
 class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
@@ -135,7 +141,8 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         x: torch.Tensor,
         x_lora: torch.Tensor,
         w_fp8: torch.Tensor,
-        scale_w: torch.Tensor,
+        scale_fwd: torch.Tensor,
+        scale_bwd: torch.Tensor,
         bias: torch.Tensor | None,
         lora_a_w: torch.Tensor,
         lora_b_w: torch.Tensor,
@@ -149,13 +156,13 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         xl_2d = x_2d if same_input else x_lora.reshape(-1, k_size)
         a_fp8, a_s = _cached_quant_row_fp8(x_2d)
         out_2d = torch._scaled_mm(
-            a_fp8, w_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_w, bias=bias, out_dtype=torch.bfloat16
+            a_fp8, w_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, bias=bias, out_dtype=torch.bfloat16
         )
         lora_a_bf16 = lora_a_w if lora_a_w.dtype == torch.bfloat16 else lora_a_w.to(torch.bfloat16)
         lora_b_bf16 = lora_b_w if lora_b_w.dtype == torch.bfloat16 else lora_b_w.to(torch.bfloat16)
         h_2d = F.linear(xl_2d, lora_a_bf16)
         torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
-        ctx.save_for_backward(xl_2d, h_2d, w_fp8, scale_w, lora_a_bf16, lora_b_bf16)
+        ctx.save_for_backward(xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
         ctx.lora_a_dtype = lora_a_w.dtype
         ctx.lora_b_dtype = lora_b_w.dtype
         ctx.scaling = scaling
@@ -166,14 +173,13 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         _clear_quant_cache()
-        xl_2d, h_2d, w_fp8, scale_w, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+        xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
         scaling = ctx.scaling
         orig_shape = ctx.orig_shape
-        k_size = orig_shape[-1]
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
 
         d_lora_b = None
-        if ctx.needs_input_grad[6]:
+        if ctx.needs_input_grad[7]:
             d_lora_b = torch.mm(dy_2d.t(), h_2d)
             if scaling != 1.0:
                 d_lora_b.mul_(scaling)
@@ -185,7 +191,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
             dh_2d.mul_(scaling)
 
         d_lora_a = None
-        if ctx.needs_input_grad[5]:
+        if ctx.needs_input_grad[6]:
             d_lora_a = torch.mm(dh_2d.t(), xl_2d)
             if d_lora_a.dtype != ctx.lora_a_dtype:
                 d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
@@ -196,7 +202,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
             dy_fp8, dy_s = quant_row_fp8(dy_2d)
             w_t_rm = w_fp8.t().contiguous()
             dx_2d = torch._scaled_mm(
-                dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_w, out_dtype=torch.bfloat16
+                dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
             )
             if ctx.same_input:
                 torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
@@ -204,7 +210,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         if (not ctx.same_input) and ctx.needs_input_grad[1]:
             dx_lora = torch.mm(dh_2d, lora_a_bf16).reshape(*orig_shape)
 
-        return dx, dx_lora, None, None, None, d_lora_a, d_lora_b, None, None
+        return dx, dx_lora, None, None, None, None, d_lora_a, d_lora_b, None, None
 
 
 @triton.jit
@@ -316,7 +322,8 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
         ctx,
         hidden: torch.Tensor,
         w_fp8: torch.Tensor,
-        scale_w: torch.Tensor,
+        scale_fwd: torch.Tensor,
+        scale_bwd: torch.Tensor,
         labels: torch.Tensor,
         logit_scale: float,
         softcap: float | None,
@@ -355,7 +362,7 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
                 h_chunk = F.pad(h_chunk, (0, 0, 0, pad_m))
             h_fp8, h_s = quant_row_fp8(h_chunk)
             logits_bf16 = torch._scaled_mm(
-                h_fp8, w_fp8.t(), scale_a=h_s.unsqueeze(1), scale_b=scale_w, out_dtype=torch.bfloat16
+                h_fp8, w_fp8.t(), scale_a=h_s.unsqueeze(1), scale_b=scale_fwd, out_dtype=torch.bfloat16
             )[:m_chunk]
 
             m_pad = m_chunk + pad_m
@@ -385,7 +392,7 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
                 dl_fp8[m_chunk:m_pad].zero_()
                 dl_s[m_chunk:m_pad].fill_(1.0)
             grad_hidden[start:end] = torch._scaled_mm(
-                dl_fp8, w_t_rm.t(), scale_a=dl_s.unsqueeze(1), scale_b=scale_w, out_dtype=torch.bfloat16
+                dl_fp8, w_t_rm.t(), scale_a=dl_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
             )[:m_chunk].to(hidden.dtype)
 
         ctx.save_for_backward(grad_hidden.view_as(hidden))
@@ -396,8 +403,8 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
     def backward(ctx, grad_loss, _grad_acc):
         (grad_hidden,) = ctx.saved_tensors
         if grad_loss is None:
-            return None, None, None, None, None, None, None, None
-        return grad_hidden * grad_loss.to(grad_hidden.dtype), None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None
+        return grad_hidden * grad_loss.to(grad_hidden.dtype), None, None, None, None, None, None, None, None
 
 
 def chunked_frozen_head_ce_fp8(
@@ -412,9 +419,9 @@ def chunked_frozen_head_ce_fp8(
     meta = _FP8_SINGLE_META.get(lm_head_weight.data_ptr())
     if meta is None or hidden.dtype != torch.bfloat16:
         return None
-    w_fp8, scale_w = meta
+    w_fp8, scale_fwd, scale_bwd = meta
     return _ChunkedFrozenFP8HeadCE.apply(
-        hidden, w_fp8, scale_w, labels, float(logit_scale), softcap, loss_denominator, int(chunk_size)
+        hidden, w_fp8, scale_fwd, scale_bwd, labels, float(logit_scale), softcap, loss_denominator, int(chunk_size)
     )
 
 
@@ -428,12 +435,14 @@ def _patched_linear_forward(self: nn.Linear, input: torch.Tensor) -> torch.Tenso
     if (
         w is not None
         and w.dtype == _FP8_DTYPE
-        and hasattr(w, "_halo_single_fp8_scale")
+        and hasattr(w, "_halo_single_fp8_scale_fwd")
         and input.is_cuda
         and input.dtype == torch.bfloat16
         and (input.numel() // input.shape[-1]) % 16 == 0
     ):
-        return _FrozenSingleFP8Linear.apply(input, w, w._halo_single_fp8_scale, self.bias)
+        return _FrozenSingleFP8Linear.apply(
+            input, w, w._halo_single_fp8_scale_fwd, w._halo_single_fp8_scale_bwd, self.bias
+        )
     return _ORIG_LINEAR_FORWARD(self, input)
 
 
@@ -463,7 +472,7 @@ def _patch_peft_lora_class(cls: type) -> None:
                 w is not None
                 and not w.requires_grad
                 and w.dtype == _FP8_DTYPE
-                and hasattr(w, "_halo_single_fp8_scale")
+                and hasattr(w, "_halo_single_fp8_scale_fwd")
                 and (x.numel() // x.shape[-1]) % 16 == 0
                 and adapter in self.lora_A
                 and adapter in self.lora_B
@@ -486,7 +495,8 @@ def _patch_peft_lora_class(cls: type) -> None:
                         x,
                         x_lora,
                         w,
-                        w._halo_single_fp8_scale,
+                        w._halo_single_fp8_scale_fwd,
+                        w._halo_single_fp8_scale_bwd,
                         self.base_layer.bias,
                         lora_a.weight,
                         lora_b.weight,
@@ -525,12 +535,15 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         with torch.no_grad():
-            scale_w = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12).view(1, 1).contiguous()
-            w_fp8 = (w.data.float() / scale_w).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+            scale_scalar = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12)
+            w_fp8 = (w.data.float() / scale_scalar).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+            scale_fwd = scale_scalar.expand(1, out_f).contiguous()
+            scale_bwd = scale_scalar.expand(1, in_f).contiguous()
             freed_bytes += w.data.numel() * w.data.element_size() - w_fp8.numel() * w_fp8.element_size()
             w.data = w_fp8
-            w._halo_single_fp8_scale = scale_w
-            _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_w)
+            w._halo_single_fp8_scale_fwd = scale_fwd
+            w._halo_single_fp8_scale_bwd = scale_bwd
+            _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
             quantized += 1
     if quantized:
         if not _LINEAR_PATCHED:
