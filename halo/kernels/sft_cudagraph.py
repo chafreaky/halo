@@ -95,7 +95,7 @@ class SFTCUDAGraphRunner:
             try:
                 return self._capture_and_run(trainer, model, inputs, num_items_in_batch, sig, device)
             except Exception as exc:
-                logger.warning("SFTCUDAGraph capture failed (%s); staying on eager path", exc)
+                logger.warning("SFTCUDAGraph capture failed (%s); staying on eager path", exc, exc_info=True)
                 self.disabled = True
                 self.graph = None
                 torch.cuda.empty_cache()
