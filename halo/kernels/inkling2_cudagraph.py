@@ -57,7 +57,7 @@ class InklingCUDAGraphRunner:
             or trainer.parallelism_config.is_cp_mode
             or trainer._pp_runner is not None
             or not model.training
-            or torch.cuda.get_device_capability() != (12, 0)
+            or torch.cuda.get_device_capability()[0] < 9
         ):
             return False
         # Only capture once all Inkling2Loop text decoder layers have disabled gradient checkpointing (48/48 fit).

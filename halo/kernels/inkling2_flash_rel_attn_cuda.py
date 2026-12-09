@@ -1342,16 +1342,21 @@ def get_flash_rel_cuda_ext(device: torch.device):
         return None
     if _EXT is not None:
         return _EXT
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
+    if device.type != "cuda":
         _EXT_FAILED = True
         return None
+    cap = torch.cuda.get_device_capability(device)
+    if cap[0] < 9:
+        _EXT_FAILED = True
+        return None
+    arch = f"sm_{cap[0]}{cap[1]}"
     try:
         from torch.utils.cpp_extension import load_inline  # noqa: PLC0415
 
-        build_dir = os.environ.get("HALO_CUDA_EXT_BUILD_DIR", "/tmp/halo_flash_rel_sm120_ext")
+        build_dir = os.environ.get("HALO_CUDA_EXT_BUILD_DIR", f"/tmp/halo_flash_rel_{arch}_ext")
         os.makedirs(build_dir, exist_ok=True)
         _EXT = load_inline(
-            name="halo_flash_rel_attn_sm120",
+            name=f"halo_flash_rel_attn_{arch}",
             cpp_sources=_CPP_SRC,
             cuda_sources=_CUDA_SRC,
             functions=[
@@ -1360,11 +1365,11 @@ def get_flash_rel_cuda_ext(device: torch.device):
                 "flash_rel_attn_bwd_dkdv_cuda",
                 "gqa_reduce_dkdv_cuda",
             ],
-            extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_120"],
+            extra_cuda_cflags=["-O3", "--use_fast_math", f"-arch={arch}"],
             build_directory=build_dir,
             verbose=False,
         )
-        logger.info("Loaded native SM120 CUDA FlashRelAttn extension (46 KiB SMEM, 2 CTAs/SM)")
+        logger.info("Loaded native %s CUDA FlashRelAttn extension (46 KiB SMEM, 2 CTAs/SM)", arch)
         return _EXT
     except Exception as exc:
         logger.warning(f"Failed to compile SM120 CUDA FlashRelAttn extension, falling back to Triton: {exc}")

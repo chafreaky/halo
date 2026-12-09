@@ -449,7 +449,7 @@ def maybe_quantize_frozen_expert_param(param: torch.Tensor) -> torch.Tensor | No
         or not param.is_cuda
         or param.dtype != torch.bfloat16
         or param.ndim != 3
-        or torch.cuda.get_device_capability(param.device) != (12, 0)
+        or torch.cuda.get_device_capability(param.device)[0] < 9
     ):
         return None
     with torch.no_grad():
@@ -468,9 +468,11 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     """Quantize frozen 3D BF16 MoE expert weights to FP8 in-place on SM120, freeing half their VRAM."""
     if not FUSE_FP8_EXPERTS or not torch.cuda.is_available():
         return 0
-    use_mxfp4_bwd = env_flag("HALO_INKLING_MXFP4_BWD", True)
-    use_nvfp4_fwd = env_flag("HALO_INKLING_NVFP4_FWD", True)
-    use_mxfp4_gu_fwd = env_flag("HALO_INKLING_MXFP4_GU_FWD", False)
+    cap = torch.cuda.get_device_capability()
+    has_fp4 = cap[0] in (10, 12)
+    use_mxfp4_bwd = has_fp4 and env_flag("HALO_INKLING_MXFP4_BWD", True)
+    use_nvfp4_fwd = has_fp4 and env_flag("HALO_INKLING_NVFP4_FWD", True)
+    use_mxfp4_gu_fwd = has_fp4 and env_flag("HALO_INKLING_MXFP4_GU_FWD", False)
     if use_mxfp4_bwd or use_mxfp4_gu_fwd:
         from halo.kernels.grouped_mm_mxfp4_sm120 import quant_mxfp4  # noqa: PLC0415
     if use_nvfp4_fwd:
@@ -493,7 +495,7 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                 or not param.is_cuda
                 or param.dtype != torch.bfloat16
                 or param.ndim != 3
-                or torch.cuda.get_device_capability(param.device) != (12, 0)
+                or torch.cuda.get_device_capability(param.device)[0] < 9
             ):
                 continue
             with torch.no_grad():

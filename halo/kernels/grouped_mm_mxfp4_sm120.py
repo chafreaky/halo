@@ -356,7 +356,7 @@ def quantize_frozen_inkling_experts_mxfp4(model: torch.nn.Module) -> int:
                 or not param.is_cuda
                 or param.dtype != torch.bfloat16
                 or param.ndim != 3
-                or torch.cuda.get_device_capability(param.device) != (12, 0)
+                or torch.cuda.get_device_capability(param.device)[0] not in (10, 12)
             ):
                 continue
             E, K, N = param.shape

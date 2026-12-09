@@ -264,7 +264,7 @@ class InklingRetainedLayersCallback(TrainerCallback):
         if (
             args.world_size != 1
             or not torch.cuda.is_available()
-            or torch.cuda.get_device_capability() != (12, 0)
+            or torch.cuda.get_device_capability()[0] < 9
             or args.gradient_accumulation_steps != 1
             or args.auto_find_batch_size
             or args.torch_compile
