@@ -144,7 +144,7 @@ def quant_row_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         num_warps = 2 if block_k <= 512 else (4 if block_k <= 2048 else 8)
         _quant_row_fp8_1pass_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=num_warps)
     else:
-        block_k = 4096
+        block_k = 8192
         _quant_row_fp8_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=8)
     return q, s
 
@@ -208,8 +208,8 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
         if nvfp4_bwd is not None:
             from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_dx  # noqa: PLC0415
 
-            w_bwd_q, s_bwd, w_inv_boost = nvfp4_bwd
-            dx_2d, dx_scale = nvfp4_bwd_dx(dy_2d, w_bwd_q, s_bwd, w_inv_boost)
+            w_bwd_q, s_bwd, w_inv_boost, amax_cache = nvfp4_bwd
+            dx_2d, dx_scale = nvfp4_bwd_dx(dy_2d, w_bwd_q, s_bwd, w_inv_boost, amax_cache=amax_cache)
             dx_2d.mul_(dx_scale.to(torch.bfloat16))
         else:
             dy_fp8, dy_s = quant_row_fp8(dy_2d)
@@ -586,8 +586,8 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
             if nvfp4_bwd is not None:
                 from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_dx  # noqa: PLC0415
 
-                w_bwd_q, s_bwd, w_inv_boost = nvfp4_bwd
-                dx_2d, dx_scale = nvfp4_bwd_dx(dy_2d, w_bwd_q, s_bwd, w_inv_boost)
+                w_bwd_q, s_bwd, w_inv_boost, amax_cache = nvfp4_bwd
+                dx_2d, dx_scale = nvfp4_bwd_dx(dy_2d, w_bwd_q, s_bwd, w_inv_boost, amax_cache=amax_cache)
                 if ctx.drop_p > 0.0:
                     dx_lora_2d = torch.mm(dh_2d, lora_a_bf16)
                     add_bitpack_dropout_bwd_inplace(dx_2d, dx_lora_2d, drop_mask, ctx.drop_p, dx_scale=dx_scale)
@@ -958,7 +958,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
             w._halo_single_fp8_scale_fwd = scale_fwd
             w._halo_single_fp8_scale_bwd = scale_bwd
             if nvfp4_bwd is not None:
-                w._halo_nvfp4_bwd = nvfp4_bwd
+                w._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
             _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
             quantized += 1
     if quantized:

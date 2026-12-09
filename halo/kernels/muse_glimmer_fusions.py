@@ -426,8 +426,8 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             if nvfp4_bwd is not None:
                 from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_dx  # noqa: PLC0415
 
-                w_bwd_q, s_bwd, w_inv_boost = nvfp4_bwd
-                dx_2d, dx_scale = nvfp4_bwd_dx(d_gu_2d, w_bwd_q, s_bwd, w_inv_boost)
+                w_bwd_q, s_bwd, w_inv_boost, amax_cache = nvfp4_bwd
+                dx_2d, dx_scale = nvfp4_bwd_dx(d_gu_2d, w_bwd_q, s_bwd, w_inv_boost, amax_cache=amax_cache)
                 if ctx.drop_g > 0.0 and ctx.drop_u > 0.0:
                     add_bitpack_dropout_dual_bwd_inplace(
                         dx_2d,
@@ -520,7 +520,7 @@ def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
             scale_s = (w_cat.abs().amax().float() / 448.0).clamp_min(1e-12)
             w_gu_fp8 = (w_cat.float() / scale_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
             if nvfp4_bwd is not None:
-                w_gu_fp8._halo_nvfp4_bwd = nvfp4_bwd
+                w_gu_fp8._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
             scale_fwd = scale_s.expand(1, 2 * i_dim).contiguous()
             scale_bwd = scale_s.expand(1, h_dim).contiguous()
             del w_cat

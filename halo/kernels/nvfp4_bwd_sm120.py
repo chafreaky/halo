@@ -160,10 +160,28 @@ def nvfp4_bwd_dx(
     w_bwd_q: torch.Tensor,
     s_bwd: torch.Tensor,
     w_inv_boost: float,
+    amax_cache: list[torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute unscaled dx_2d via 1,170 TF/s NVFP4 _scaled_mm and return (dx_2d, dx_scale_f32_scalar)."""
-    dy_q, dy_s, dy_amax, m = quant_nvfp4_swizzled_dyn(dy_2d)
-    dx_2d = torch._scaled_mm(dy_q, w_bwd_q.t(), scale_a=dy_s, scale_b=s_bwd, out_dtype=torch.bfloat16)
+    if dy_2d.stride(-1) != 1:
+        dy_2d = dy_2d.contiguous()
+    m, k = dy_2d.shape
+    m_pad = ((m + 127) // 128) * 128
+    # Reuse cached per-layer dy_amax (2x headroom) once populated to eliminate 260 full-HBM absmax passes/step.
+    if amax_cache is not None and amax_cache[0] is not None:
+        dy_amax = amax_cache[0]
+    else:
+        dy_amax = fast_absmax_f32(dy_2d).squeeze(0) * 2.0
+        if amax_cache is not None and not torch.cuda.is_current_stream_capturing():
+            amax_cache[0] = dy_amax.detach()
+    q = torch.empty((m_pad, k // 2), device=dy_2d.device, dtype=torch.uint8)
+    s = torch.empty((m_pad, k // 16), device=dy_2d.device, dtype=torch.float8_e4m3fn)
+    rows_per_cta = 8
+    grid = (m_pad // rows_per_cta, k // 64)
+    _quant_nvfp4_swizzled_dyn_kernel[grid](
+        dy_2d, q, s, dy_amax, dy_2d.stride(0), m, K=k, ROWS_PER_CTA=rows_per_cta, num_warps=2
+    )
+    dx_2d = torch._scaled_mm(q.view(_NVFP4_DTYPE), w_bwd_q.t(), scale_a=s, scale_b=s_bwd, out_dtype=torch.bfloat16)
     if dx_2d.shape[0] != m:
         dx_2d = dx_2d[:m]
     dx_scale = dy_amax * (w_inv_boost / _TARGET_MAX)
