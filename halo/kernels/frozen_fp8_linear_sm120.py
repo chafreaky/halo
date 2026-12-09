@@ -225,25 +225,25 @@ def _bitpack_dropout_fwd_kernel(
     x_ptr,
     out_ptr,
     mask_ptr,
-    n_bytes,
+    n_elems,
     p,
     inv_keep,
     seed,
     BLOCK_BYTES: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    byte_offs = pid * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
-    valid = byte_offs < n_bytes
-    elem_base = byte_offs * 8
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
     packed = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
     for b in tl.static_range(8):
-        offs = elem_base + b
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
         x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
         keep = tl.rand(seed, offs.to(tl.int32)) >= p
         packed = packed | (keep.to(tl.uint8) << b)
         y = tl.where(keep, x * inv_keep, 0.0).to(tl.bfloat16)
         tl.store(out_ptr + offs, y, mask=valid)
-    tl.store(mask_ptr + byte_offs, packed, mask=valid)
+    tl.store(mask_ptr + pid * BLOCK_BYTES + tid, packed)
 
 
 @triton.jit
@@ -251,17 +251,17 @@ def _add_bitpack_dropout_bwd_kernel(
     dx_ptr,
     dx_lora_ptr,
     mask_ptr,
-    n_bytes,
+    n_elems,
     inv_keep,
     BLOCK_BYTES: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    byte_offs = pid * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
-    valid = byte_offs < n_bytes
-    elem_base = byte_offs * 8
-    packed = tl.load(mask_ptr + byte_offs, mask=valid, other=0)
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
+    packed = tl.load(mask_ptr + pid * BLOCK_BYTES + tid)
     for b in tl.static_range(8):
-        offs = elem_base + b
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
         keep = ((packed >> b) & 1) != 0
         dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32)
         dl = tl.load(dx_lora_ptr + offs, mask=valid, other=0.0).to(tl.float32)
@@ -273,23 +273,22 @@ def bitpack_dropout_fwd(x_2d: torch.Tensor, p: float) -> tuple[torch.Tensor, tor
     if not x_2d.is_contiguous():
         x_2d = x_2d.contiguous()
     n_elems = x_2d.numel()
-    n_bytes = n_elems // 8
+    block_bytes = 256
+    n_tiles = triton.cdiv(n_elems, block_bytes * 8)
     out = torch.empty_like(x_2d)
-    mask = torch.empty((n_bytes,), device=x_2d.device, dtype=torch.uint8)
-    block_bytes = 128
-    grid = (triton.cdiv(n_bytes, block_bytes),)
-    _bitpack_dropout_fwd_kernel[grid](
-        x_2d, out, mask, n_bytes, float(p), float(1.0 / (1.0 - p)), _next_dropout_seed(), BLOCK_BYTES=block_bytes, num_warps=4
+    mask = torch.empty((n_tiles * block_bytes,), device=x_2d.device, dtype=torch.uint8)
+    _bitpack_dropout_fwd_kernel[(n_tiles,)](
+        x_2d, out, mask, n_elems, float(p), float(1.0 / (1.0 - p)), _next_dropout_seed(), BLOCK_BYTES=block_bytes, num_warps=4
     )
     return out, mask
 
 
 def add_bitpack_dropout_bwd_inplace(dx_2d: torch.Tensor, dx_lora_2d: torch.Tensor, mask: torch.Tensor, p: float) -> None:
-    n_bytes = mask.numel()
-    block_bytes = 128
-    grid = (triton.cdiv(n_bytes, block_bytes),)
-    _add_bitpack_dropout_bwd_kernel[grid](
-        dx_2d, dx_lora_2d, mask, n_bytes, float(1.0 / (1.0 - p)), BLOCK_BYTES=block_bytes, num_warps=4
+    n_elems = dx_2d.numel()
+    block_bytes = 256
+    n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+    _add_bitpack_dropout_bwd_kernel[(n_tiles,)](
+        dx_2d, dx_lora_2d, mask, n_elems, float(1.0 / (1.0 - p)), BLOCK_BYTES=block_bytes, num_warps=4
     )
 
 

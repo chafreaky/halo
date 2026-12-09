@@ -11,10 +11,17 @@ import logging
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.frozen_fp8_linear_sm120 import (
+    add_bitpack_dropout_bwd_inplace,
+    bitpack_dropout_fwd,
+    quant_row_fp8,
+    transpose_fp8_contiguous,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +218,251 @@ class _FusedSwiGLU(torch.autograd.Function):
         return dg, du
 
 
+@triton.jit
+def _swiglu_fwd_2d_kernel(gu_ptr, out_ptr, stride_gum, stride_om, I: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < I
+    g = tl.load(gu_ptr + row * stride_gum + cols, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(gu_ptr + row * stride_gum + I + cols, mask=mask, other=0.0).to(tl.float32)
+    out = (g * tl.sigmoid(g)) * u
+    tl.store(out_ptr + row * stride_om + cols, out.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _swiglu_bwd_packed_kernel(dy_ptr, gu_ptr, dgu_ptr, stride_dym, stride_gum, I: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < I
+    dy = tl.load(dy_ptr + row * stride_dym + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(gu_ptr + row * stride_gum + cols, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(gu_ptr + row * stride_gum + I + cols, mask=mask, other=0.0).to(tl.float32)
+    s = tl.sigmoid(g)
+    du = dy * (g * s)
+    dg = dy * u * (s * (1.0 + g * (1.0 - s)))
+    tl.store(dgu_ptr + row * stride_gum + cols, dg.to(tl.bfloat16), mask=mask)
+    tl.store(dgu_ptr + row * stride_gum + I + cols, du.to(tl.bfloat16), mask=mask)
+
+
+class _FusedGateUpSwiGLU(torch.autograd.Function):
+    """Fused gate_proj + up_proj single-GEMM FP8 + LoRA + SwiGLU (1 fwd GEMM, 1 bwd dx GEMM)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_gu_fp8: torch.Tensor,
+        scale_fwd: torch.Tensor,
+        scale_bwd: torch.Tensor,
+        la_g: torch.Tensor,
+        lb_g: torch.Tensor,
+        scale_g: float,
+        drop_g: float,
+        la_u: torch.Tensor,
+        lb_u: torch.Tensor,
+        scale_u: float,
+        drop_u: float,
+    ):
+        orig_shape = x.shape
+        h_dim = orig_shape[-1]
+        i_dim = w_gu_fp8.shape[0] // 2
+        x_2d = x.reshape(-1, h_dim)
+        m = x_2d.shape[0]
+
+        a_fp8, a_s = quant_row_fp8(x_2d)
+        gu_2d = torch._scaled_mm(
+            a_fp8, w_gu_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, out_dtype=torch.bfloat16
+        )
+
+        la_g_bf16 = la_g if la_g.dtype == torch.bfloat16 else la_g.to(torch.bfloat16)
+        lb_g_bf16 = lb_g if lb_g.dtype == torch.bfloat16 else lb_g.to(torch.bfloat16)
+        la_u_bf16 = la_u if la_u.dtype == torch.bfloat16 else la_u.to(torch.bfloat16)
+        lb_u_bf16 = lb_u if lb_u.dtype == torch.bfloat16 else lb_u.to(torch.bfloat16)
+
+        if drop_g > 0.0:
+            xl_g, mask_g = bitpack_dropout_fwd(x_2d, drop_g)
+        else:
+            xl_g = x_2d
+            mask_g = torch.empty(0, device=x.device, dtype=torch.uint8)
+        h_g = F.linear(xl_g, la_g_bf16)
+        torch.addmm(gu_2d[:, :i_dim], h_g, lb_g_bf16.t(), beta=1.0, alpha=scale_g, out=gu_2d[:, :i_dim])
+
+        if drop_u > 0.0:
+            xl_u, mask_u = bitpack_dropout_fwd(x_2d, drop_u)
+        else:
+            xl_u = x_2d
+            mask_u = torch.empty(0, device=x.device, dtype=torch.uint8)
+        h_u = F.linear(xl_u, la_u_bf16)
+        torch.addmm(gu_2d[:, i_dim:], h_u, lb_u_bf16.t(), beta=1.0, alpha=scale_u, out=gu_2d[:, i_dim:])
+
+        out_2d = torch.empty((m, i_dim), device=x.device, dtype=torch.bfloat16)
+        block = 1024
+        _swiglu_fwd_2d_kernel[(m, triton.cdiv(i_dim, block))](
+            gu_2d, out_2d, gu_2d.stride(0), out_2d.stride(0), I=i_dim, BLOCK=block, num_warps=4
+        )
+        ctx.save_for_backward(
+            gu_2d,
+            xl_g,
+            mask_g,
+            h_g,
+            xl_u,
+            mask_u,
+            h_u,
+            w_gu_fp8,
+            scale_bwd,
+            la_g_bf16,
+            lb_g_bf16,
+            la_u_bf16,
+            lb_u_bf16,
+        )
+        ctx.orig_shape = orig_shape
+        ctx.i_dim = i_dim
+        ctx.scale_g = scale_g
+        ctx.drop_g = drop_g
+        ctx.scale_u = scale_u
+        ctx.drop_u = drop_u
+        ctx.la_g_dtype = la_g.dtype
+        ctx.lb_g_dtype = lb_g.dtype
+        ctx.la_u_dtype = la_u.dtype
+        ctx.lb_u_dtype = lb_u.dtype
+        return out_2d.reshape(*orig_shape[:-1], i_dim)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        (
+            gu_2d,
+            xl_g,
+            mask_g,
+            h_g,
+            xl_u,
+            mask_u,
+            h_u,
+            w_gu_fp8,
+            scale_bwd,
+            la_g_bf16,
+            lb_g_bf16,
+            la_u_bf16,
+            lb_u_bf16,
+        ) = ctx.saved_tensors
+        i_dim = ctx.i_dim
+        orig_shape = ctx.orig_shape
+        dy_2d = grad_output.reshape(-1, i_dim)
+        if dy_2d.stride(-1) != 1:
+            dy_2d = dy_2d.contiguous()
+        m = dy_2d.shape[0]
+
+        d_gu_2d = torch.empty_like(gu_2d)
+        block = 1024
+        _swiglu_bwd_packed_kernel[(m, triton.cdiv(i_dim, block))](
+            dy_2d, gu_2d, d_gu_2d, dy_2d.stride(0), gu_2d.stride(0), I=i_dim, BLOCK=block, num_warps=4
+        )
+        dg_2d = d_gu_2d[:, :i_dim]
+        du_2d = d_gu_2d[:, i_dim:]
+
+        d_lb_g = None
+        if ctx.needs_input_grad[5]:
+            d_lb_g = torch.mm(dg_2d.t(), h_g)
+            if ctx.scale_g != 1.0:
+                d_lb_g.mul_(ctx.scale_g)
+            if d_lb_g.dtype != ctx.lb_g_dtype:
+                d_lb_g = d_lb_g.to(ctx.lb_g_dtype)
+        dh_g = torch.mm(dg_2d, lb_g_bf16)
+        if ctx.scale_g != 1.0:
+            dh_g.mul_(ctx.scale_g)
+        d_la_g = None
+        if ctx.needs_input_grad[4]:
+            d_la_g = torch.mm(dh_g.t(), xl_g)
+            if d_la_g.dtype != ctx.la_g_dtype:
+                d_la_g = d_la_g.to(ctx.la_g_dtype)
+
+        d_lb_u = None
+        if ctx.needs_input_grad[9]:
+            d_lb_u = torch.mm(du_2d.t(), h_u)
+            if ctx.scale_u != 1.0:
+                d_lb_u.mul_(ctx.scale_u)
+            if d_lb_u.dtype != ctx.lb_u_dtype:
+                d_lb_u = d_lb_u.to(ctx.lb_u_dtype)
+        dh_u = torch.mm(du_2d, lb_u_bf16)
+        if ctx.scale_u != 1.0:
+            dh_u.mul_(ctx.scale_u)
+        d_la_u = None
+        if ctx.needs_input_grad[8]:
+            d_la_u = torch.mm(dh_u.t(), xl_u)
+            if d_la_u.dtype != ctx.la_u_dtype:
+                d_la_u = d_la_u.to(ctx.la_u_dtype)
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            d_gu_fp8, d_gu_s = quant_row_fp8(d_gu_2d)
+            w_t_rm = transpose_fp8_contiguous(w_gu_fp8)
+            dx_2d = torch._scaled_mm(
+                d_gu_fp8, w_t_rm.t(), scale_a=d_gu_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
+            )
+            if ctx.drop_g > 0.0:
+                add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g)
+            else:
+                torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+            if ctx.drop_u > 0.0:
+                add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_u, la_u_bf16), mask_u, ctx.drop_u)
+            else:
+                torch.addmm(dx_2d, dh_u, la_u_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+            dx = dx_2d.reshape(*orig_shape)
+
+        return dx, None, None, None, d_la_g, d_lb_g, None, None, d_la_u, d_lb_u, None, None
+
+
+def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
+    """Fuse MuseGlimmerTextMLP gate_proj + up_proj frozen BF16 weights into a single [2*I, H] SM120 FP8 weight."""
+    if not FUSE_MUSE_GLIMMER or not torch.cuda.is_available():
+        return 0
+    fused = 0
+    for module in model.modules():
+        if type(module).__name__ != "MuseGlimmerTextMLP":
+            continue
+        gp = getattr(module, "gate_proj", None)
+        up = getattr(module, "up_proj", None)
+        if gp is None or up is None or not hasattr(gp, "base_layer") or not hasattr(up, "base_layer"):
+            continue
+        gb, ub = gp.base_layer, up.base_layer
+        if not (isinstance(gb, nn.Linear) and isinstance(ub, nn.Linear)):
+            continue
+        wg, wu = gb.weight, ub.weight
+        if (
+            wg is None
+            or wu is None
+            or wg.requires_grad
+            or wu.requires_grad
+            or wg.dtype != torch.bfloat16
+            or wu.dtype != torch.bfloat16
+            or gb.bias is not None
+            or ub.bias is not None
+            or wg.shape != wu.shape
+            or not wg.is_cuda
+            or torch.cuda.get_device_capability(wg.device) != (12, 0)
+        ):
+            continue
+        i_dim, h_dim = wg.shape
+        if i_dim % 16 != 0 or h_dim % 16 != 0:
+            continue
+        with torch.no_grad():
+            w_cat = torch.cat([wg.data, wu.data], dim=0)
+            scale_s = (w_cat.abs().amax().float() / 448.0).clamp_min(1e-12)
+            w_gu_fp8 = (w_cat.float() / scale_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            scale_fwd = scale_s.expand(1, 2 * i_dim).contiguous()
+            scale_bwd = scale_s.expand(1, h_dim).contiguous()
+            del w_cat
+            wg.data = torch.empty(0, device=wg.device, dtype=torch.float8_e4m3fn)
+            wu.data = torch.empty(0, device=wu.device, dtype=torch.float8_e4m3fn)
+            module._halo_fused_gu = (w_gu_fp8, scale_fwd, scale_bwd)
+            fused += 1
+    if fused:
+        torch.cuda.empty_cache()
+        logger.info("Fused %d MuseGlimmerTextMLP gate_proj+up_proj pairs into single [2*I, H] SM120 FP8 weights", fused)
+    return fused
+
+
 def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return _FusedSwiGLU.apply(gate, up)
 
@@ -263,6 +515,45 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
 
             def _mlp_fwd(self, x: torch.Tensor, _orig=orig_fwd):
                 if x.is_cuda and x.dtype == torch.bfloat16 and not torch.compiler.is_compiling():
+                    fgu = getattr(self, "_halo_fused_gu", None)
+                    if fgu is not None and (x.numel() // x.shape[-1]) % 16 == 0 and x.numel() % 8 == 0:
+                        gp, up = self.gate_proj, self.up_proj
+                        if (
+                            not gp.merged
+                            and not up.merged
+                            and not gp.disable_adapters
+                            and not up.disable_adapters
+                            and len(gp.active_adapters) == 1
+                            and len(up.active_adapters) == 1
+                        ):
+                            ag, au = gp.active_adapters[0], up.active_adapters[0]
+                            dg, du = gp.lora_dropout[ag], up.lora_dropout[au]
+                            drop_g = (
+                                0.0
+                                if (not gp.training or isinstance(dg, nn.Identity) or getattr(dg, "p", 1.0) == 0.0)
+                                else float(dg.p)
+                            )
+                            drop_u = (
+                                0.0
+                                if (not up.training or isinstance(du, nn.Identity) or getattr(du, "p", 1.0) == 0.0)
+                                else float(du.p)
+                            )
+                            w_gu_fp8, scale_fwd, scale_bwd = fgu
+                            act = _FusedGateUpSwiGLU.apply(
+                                x,
+                                w_gu_fp8,
+                                scale_fwd,
+                                scale_bwd,
+                                gp.lora_A[ag].weight,
+                                gp.lora_B[ag].weight,
+                                float(gp.scaling[ag]),
+                                drop_g,
+                                up.lora_A[au].weight,
+                                up.lora_B[au].weight,
+                                float(up.scaling[au]),
+                                drop_u,
+                            )
+                            return self.down_proj(act)
                     return self.down_proj(fused_swiglu(self.gate_proj(x), self.up_proj(x)))
                 return _orig(self, x)
 
