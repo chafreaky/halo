@@ -77,6 +77,14 @@ class SFTCUDAGraphRunner:
         if not self._can_capture(trainer, model):
             return None
 
+        # Packed SFT batches with all-1 attention_mask can drop attention_mask inside the graph
+        # (avoids HuggingFace create_causal_mask's `.any()` host sync, which invalidates CUDA Graph capture).
+        attn_mask = inputs.get("attention_mask")
+        if attn_mask is not None:
+            if not bool(attn_mask.all().item()):
+                return None
+            inputs = {k: v for k, v in inputs.items() if k != "attention_mask"}
+
         sig = _tensor_signature(inputs)
         if sig is None:
             return None
