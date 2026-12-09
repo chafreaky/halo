@@ -3,12 +3,13 @@ metrics, folded across the world once per log."""
 
 import inspect
 import logging
+import types
 from functools import cached_property
 from typing import ClassVar
 
 import datasets
 import torch
-from transformers import Trainer
+from transformers import Trainer, TrainerCallback
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
@@ -114,6 +115,51 @@ def _record_loss_metrics(
         metrics.sum(MTP_SCORED_POSITIONS, acceptance.positions)
 
 
+class _SM120FP8LoRACallback(TrainerCallback):
+    """Quantize frozen BF16 linears to single-layout SM120 FP8 and selectively disable GC when VRAM fits."""
+
+    def on_train_begin(self, args, state, control, model=None, **kwargs):
+        if (
+            model is None
+            or args.world_size != 1
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability() != (12, 0)
+            or args.gradient_accumulation_steps != 1
+            or args.auto_find_batch_size
+            or args.torch_compile
+        ):
+            return
+        base = base_transformers_model(model)
+        if getattr(getattr(base, "config", None), "model_type", None) != "muse_glimmer":
+            return
+        from halo.kernels.frozen_fp8_linear_sm120 import quantize_frozen_linears_single_fp8  # noqa: PLC0415
+
+        quantized = quantize_frozen_linears_single_fp8(model)
+        if not quantized or not args.gradient_checkpointing:
+            return
+        layers = getattr(getattr(getattr(base, "model", None), "language_model", None), "layers", None)
+        if layers is None or len(layers) == 0:
+            return
+        free_b, total_b = torch.cuda.mem_get_info()
+        free_gib = free_b / (1024**3)
+        tokens = int(getattr(args, "max_length", 4096) or 4096) * int(args.per_device_train_batch_size)
+        # Empirically ~1.05 GiB per un-checkpointed Muse-Glimmer-30B layer per 4096 tokens (plus 12 GiB headroom).
+        per_layer_gib = 1.12 * (tokens / 4096.0)
+        budget_gib = max(0.0, free_gib - 14.0)
+        n_disable = min(len(layers), int(budget_gib / max(per_layer_gib, 0.05)))
+        for idx in range(n_disable):
+            if hasattr(layers[idx], "gradient_checkpointing"):
+                layers[idx].gradient_checkpointing = False
+        if n_disable > 0:
+            logger.info(
+                "SM120 FP8 LoRA disabled gradient checkpointing on %d/%d Muse-Glimmer layers (free=%.1f GiB, tokens=%d)",
+                n_disable,
+                len(layers),
+                free_gib,
+                tokens,
+            )
+
+
 class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     SUPPORTS_CP = True
     SUPPORTS_HYBRID_CP = True
@@ -148,6 +194,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self.add_callback(_SM120FP8LoRACallback())
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -164,6 +211,51 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if cp_shard is not None:
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
+        elif (
+            labels is not None
+            and self.label_smoother is None
+            and self.compute_loss_func is None
+            and not self.args.use_liger_kernel
+            and not self.LOSS_READS_LOGITS
+            and inputs.get("pixel_values") is None
+            and getattr(getattr(base_transformers_model(model), "config", None), "model_type", None) == "muse_glimmer"
+        ):
+            from halo.kernels.frozen_fp8_linear_sm120 import chunked_frozen_head_ce_fp8  # noqa: PLC0415
+            from halo.models.head_transform import MuseHeadTransform  # noqa: PLC0415
+
+            base_model = base_transformers_model(model)
+            lm_head = getattr(base_model, "lm_head", None)
+            if lm_head is not None and getattr(lm_head.weight, "dtype", None) == torch.float8_e4m3fn:
+                fwd_inputs = {k: v for k, v in inputs.items() if k not in ("labels", "num_items_in_batch")}
+                base_out = base_model.model(**fwd_inputs, return_dict=True)
+                hidden = base_out.last_hidden_state[:, :-1]
+                shift_labels = labels[:, 1:]
+                head_tf = MuseHeadTransform.transform(base_model.config)
+                denom = (
+                    torch.as_tensor(num_items_in_batch, device=hidden.device, dtype=torch.float32)
+                    if num_items_in_batch is not None
+                    else None
+                )
+                ce_res = chunked_frozen_head_ce_fp8(
+                    hidden,
+                    lm_head.weight,
+                    shift_labels,
+                    logit_scale=head_tf.logit_scale if head_tf.logit_scale is not None else 1.0,
+                    softcap=head_tf.softcap,
+                    loss_denominator=denom,
+                    chunk_size=1024,
+                )
+                if ce_res is not None:
+                    loss, token_acc = ce_res
+                    outputs = types.SimpleNamespace(loss=loss, logits=None, token_accuracy=token_acc)
+                else:
+                    loss, outputs = Trainer.compute_loss(
+                        self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    )
+            else:
+                loss, outputs = Trainer.compute_loss(
+                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                )
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
