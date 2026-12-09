@@ -1,4 +1,0 @@
-Inkling reentrant tape found 24 decoder layers
-Inkling reentrant tape measured 48 eligible calls of 48 at 57.37 GiB peak reserved
-Inkling reentrant tape verified 8 of 8 budgeted calls
-Inkling reentrant tape reused 8 of 48 decoder invocations at step 4

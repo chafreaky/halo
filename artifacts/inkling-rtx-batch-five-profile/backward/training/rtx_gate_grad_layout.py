@@ -1,1 +1,0 @@
-../screen/rtx_gate_grad_layout.py

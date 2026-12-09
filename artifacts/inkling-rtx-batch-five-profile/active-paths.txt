@@ -1,4 +1,0 @@
-12/08/2026 12:44:13 - INFO - halo.kernels.inkling2_output_gate - Using fused Inkling output gate at shape (1, 17, 3072)
-  0%|          | 0/15 [00:00<?, ?it/s]12/08/2026 12:44:22 - INFO - halo.kernels.inkling2_output_gate - Using fused Inkling output gate at shape (5, 2048, 3072)
-12/08/2026 12:44:30 - INFO - halo.kernels.chunked_frozen_head_ce - Using fused frozen-head gradient epilogue
- 20%|██        | 3/15 [00:31<01:37,  8.12s/it]12/08/2026 12:44:50 - INFO - halo.callbacks.inkling2_retained_layers - Inkling reentrant tape reused 7 of 48 decoder invocations at step 4

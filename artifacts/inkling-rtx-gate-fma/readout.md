@@ -1,5 +1,0 @@
-# Exact CUDA gate gradients in full training
-
-Candidate 1ad09935 ran the unmodified official 1024 × 8 workload on one RTX PRO 6000 in the personal Modal workspace, with retained layers enabled. The 25-step measurement recorded 2,780.70 tokens/s and 78.06 GiB peak allocated. Activation retention reused eight calls per step. All 25 losses, gradient norms, batch digests and optimizer parameter counts matched the earlier batched-Flex checkpoint (before gate fusion or retention) exactly. The original split-rounding gate had diverged by up to 0.002928 in loss and 0.084805 in gradient norm.
-
-All eleven focused CUDA checks passed, including bitwise comparisons of output and four gradient sources on actual decoder unbind layouts at batches one and eight. The six applicable single-run checks passed against the archived stock launches. The previous combined run measured 2,771.76 tokens/s, and the previous batched-Flex checkpoint measured 2,578.60 tokens/s. These comparisons use separate launches. They establish a numerically verified candidate for further work. An official three-repeat comparison across the full row remains pending.
