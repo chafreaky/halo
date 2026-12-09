@@ -162,7 +162,13 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         lora_b_bf16 = lora_b_w if lora_b_w.dtype == torch.bfloat16 else lora_b_w.to(torch.bfloat16)
         h_2d = F.linear(xl_2d, lora_a_bf16)
         torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
-        ctx.save_for_backward(xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
+        if k_size >= 16384:
+            xl_fp8, xl_s = (a_fp8, a_s) if same_input else quant_row_fp8(xl_2d)
+            ctx.save_for_backward(xl_fp8, xl_s, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
+            ctx.xl_is_fp8 = True
+        else:
+            ctx.save_for_backward(xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
+            ctx.xl_is_fp8 = False
         ctx.lora_a_dtype = lora_a_w.dtype
         ctx.lora_b_dtype = lora_b_w.dtype
         ctx.scaling = scaling
@@ -173,7 +179,12 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         _clear_quant_cache()
-        xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+        if ctx.xl_is_fp8:
+            xl_fp8, xl_s, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+            xl_2d = None
+        else:
+            xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+            xl_fp8 = xl_s = None
         scaling = ctx.scaling
         orig_shape = ctx.orig_shape
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
@@ -192,6 +203,8 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
 
         d_lora_a = None
         if ctx.needs_input_grad[6]:
+            if ctx.xl_is_fp8:
+                xl_2d = xl_fp8.to(torch.bfloat16) * xl_s.to(torch.bfloat16).unsqueeze(1)
             d_lora_a = torch.mm(dh_2d.t(), xl_2d)
             if d_lora_a.dtype != ctx.lora_a_dtype:
                 d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
@@ -532,7 +545,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if module.bias is not None and module.bias.requires_grad:
             continue
         out_f, in_f = w.shape
-        if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
+        if out_f < 256 or in_f < 256 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         with torch.no_grad():
             scale_scalar = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12)
