@@ -143,9 +143,9 @@ class _SM120FP8LoRACallback(TrainerCallback):
         free_b, total_b = torch.cuda.mem_get_info()
         free_gib = free_b / (1024**3)
         tokens = int(getattr(args, "max_length", 4096) or 4096) * int(args.per_device_train_batch_size)
-        # Empirically ~1.05 GiB per un-checkpointed Muse-Glimmer-30B layer per 4096 tokens (plus 12 GiB headroom).
-        per_layer_gib = 1.12 * (tokens / 4096.0)
-        budget_gib = max(0.0, free_gib - 14.0)
+        # Empirically ~1.55 GiB per un-checkpointed Muse-Glimmer-30B layer per 4096 tokens (keep 16 GiB headroom).
+        per_layer_gib = 1.65 * (tokens / 4096.0)
+        budget_gib = max(0.0, free_gib - 16.0)
         n_disable = min(len(layers), int(budget_gib / max(per_layer_gib, 0.05)))
         for idx in range(n_disable):
             if hasattr(layers[idx], "gradient_checkpointing"):
