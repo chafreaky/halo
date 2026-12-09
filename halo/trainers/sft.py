@@ -133,10 +133,12 @@ class _SM120FP8LoRACallback(TrainerCallback):
         if getattr(getattr(base, "config", None), "model_type", None) != "muse_glimmer":
             return
         from halo.kernels.frozen_fp8_linear_sm120 import quantize_frozen_linears_single_fp8  # noqa: PLC0415
+        from halo.kernels.frozen_nvfp4_linear_sm120 import quantize_frozen_linears_dual_nvfp4  # noqa: PLC0415
         from halo.kernels.muse_glimmer_fusions import patch_muse_glimmer_fusions  # noqa: PLC0415
 
         patch_muse_glimmer_fusions(model)
-        quantized = quantize_frozen_linears_single_fp8(model)
+        quantized = quantize_frozen_linears_dual_nvfp4(model)
+        quantized += quantize_frozen_linears_single_fp8(model)
         if not quantized or not args.gradient_checkpointing:
             return
         layers = getattr(getattr(getattr(base, "model", None), "language_model", None), "layers", None)

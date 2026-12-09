@@ -515,25 +515,33 @@ def chunked_frozen_head_ce_fp8(
     )
 
 
-_ORIG_LINEAR_FORWARD = nn.Linear.forward
 _LINEAR_PATCHED = False
 _PEFT_LORA_PATCHED: set[type] = set()
 
 
-def _patched_linear_forward(self: nn.Linear, input: torch.Tensor) -> torch.Tensor:
-    w = self.weight
-    if (
-        w is not None
-        and w.dtype == _FP8_DTYPE
-        and hasattr(w, "_halo_single_fp8_scale_fwd")
-        and input.is_cuda
-        and input.dtype == torch.bfloat16
-        and (input.numel() // input.shape[-1]) % 16 == 0
-    ):
-        return _FrozenSingleFP8Linear.apply(
-            input, w, w._halo_single_fp8_scale_fwd, w._halo_single_fp8_scale_bwd, self.bias
-        )
-    return _ORIG_LINEAR_FORWARD(self, input)
+def _install_fp8_linear_patch() -> None:
+    global _LINEAR_PATCHED
+    if _LINEAR_PATCHED:
+        return
+    prev_linear_fwd = nn.Linear.forward
+
+    def _patched_linear_forward(self: nn.Linear, input: torch.Tensor, _prev=prev_linear_fwd) -> torch.Tensor:
+        w = self.weight
+        if (
+            w is not None
+            and w.dtype == _FP8_DTYPE
+            and hasattr(w, "_halo_single_fp8_scale_fwd")
+            and input.is_cuda
+            and input.dtype == torch.bfloat16
+            and (input.numel() // input.shape[-1]) % 16 == 0
+        ):
+            return _FrozenSingleFP8Linear.apply(
+                input, w, w._halo_single_fp8_scale_fwd, w._halo_single_fp8_scale_bwd, self.bias
+            )
+        return _prev(self, input)
+
+    nn.Linear.forward = _patched_linear_forward
+    _LINEAR_PATCHED = True
 
 
 def _patch_peft_lora_class(cls: type) -> None:
@@ -636,9 +644,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
             _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
             quantized += 1
     if quantized:
-        if not _LINEAR_PATCHED:
-            nn.Linear.forward = _patched_linear_forward
-            _LINEAR_PATCHED = True
+        _install_fp8_linear_patch()
         for module in model.modules():
             if (
                 hasattr(module, "base_layer")
