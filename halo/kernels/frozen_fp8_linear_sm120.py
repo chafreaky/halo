@@ -412,6 +412,63 @@ def add_bitpack_dropout_bwd_inplace(
 
 
 @triton.jit
+def _bitpack_dropout_bwd_only_kernel(
+    dy_ptr,
+    mask_ptr,
+    dx_ptr,
+    n_elems,
+    inv_keep,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
+    packed = tl.load(mask_ptr + pid * BLOCK_BYTES + tid)
+    for b in tl.static_range(8):
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
+        keep = ((packed >> b) & 1) != 0
+        dy = tl.load(dy_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        out = tl.where(keep, dy * inv_keep, 0.0).to(tl.bfloat16)
+        tl.store(dx_ptr + offs, out, mask=valid)
+
+
+class _BitpackDropoutFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, p: float):
+        out, mask = bitpack_dropout_fwd(x, p)
+        ctx.save_for_backward(mask)
+        ctx.p = p
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        (mask,) = ctx.saved_tensors
+        dy = grad_output.contiguous()
+        dx = torch.empty_like(dy)
+        n_elems = dy.numel()
+        block_bytes = 256
+        n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+        _bitpack_dropout_bwd_only_kernel[(n_tiles,)](
+            dy, mask, dx, n_elems, float(1.0 / (1.0 - ctx.p)), BLOCK_BYTES=block_bytes, num_warps=4
+        )
+        return dx, None
+
+
+class _BitpackDropoutModule(nn.Module):
+    """CUDA-Graph-safe 1-bit bit-packed dropout for BF16 LoRA modules (e.g. k_proj/v_proj)."""
+
+    def __init__(self, p: float):
+        super().__init__()
+        self.p = float(p)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.training or self.p <= 0.0 or not x.is_cuda or x.dtype != torch.bfloat16:
+            return x
+        return _BitpackDropoutFn.apply(x, self.p)
+
+
+@triton.jit
 def _dequant_fp8_bitpack_masked_bf16_kernel(
     q_ptr,
     s_ptr,
@@ -915,6 +972,11 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
                 and isinstance(module.base_layer, nn.Linear)
             ):
                 _patch_peft_lora_class(type(module))
+                # Replace nn.Dropout on remaining BF16 LoRA modules (e.g. k_proj/v_proj) with CUDA-Graph-safe 1-bit dropout.
+                if hasattr(module, "lora_dropout"):
+                    for adapter_name, drop_mod in list(module.lora_dropout.items()):
+                        if isinstance(drop_mod, nn.Dropout) and drop_mod.p > 0.0:
+                            module.lora_dropout[adapter_name] = _BitpackDropoutModule(drop_mod.p)
         torch.cuda.empty_cache()
         logger.info(
             "Quantized %d frozen nn.Linear layers to single-layout SM120 FP8 (freed %.2f GiB)",
