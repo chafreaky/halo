@@ -33,6 +33,26 @@ _FP8_SINGLE_META: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {
 
 
 @triton.jit
+def _quant_row_fp8_1pass_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    stride_xm,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_K)
+    mask = cols < K
+    x = tl.load(x_ptr + row * stride_xm + cols, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(x), 0)
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    tl.store(s_ptr + row, scale)
+    q = tl.clamp(x * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(q_ptr + row * K + cols, q, mask=mask)
+
+
+@triton.jit
 def _quant_row_fp8_kernel(
     x_ptr,
     q_ptr,
@@ -61,14 +81,71 @@ def _quant_row_fp8_kernel(
         tl.store(out_base + cols, q, mask=mask)
 
 
+@triton.jit
+def _dequant_row_fp8_bf16_kernel(
+    q_ptr,
+    s_ptr,
+    out_ptr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    cols = col_block * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = cols < K
+    s = tl.load(s_ptr + row)
+    q = tl.load(q_ptr + row * K + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * K + cols, (q * s).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _transpose_fp8_kernel(
+    in_ptr,
+    out_ptr,
+    M,
+    N,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    tile = tl.load(in_ptr + offs_m[:, None] * N + offs_n[None, :], mask=mask)
+    tl.store(out_ptr + offs_n[:, None] * M + offs_m[None, :], tl.trans(tile), mask=tl.trans(mask))
+
+
+def transpose_fp8_contiguous(w_fp8: torch.Tensor) -> torch.Tensor:
+    """Coalesced 64x64 tiled transpose [M, N] -> [N, M] for float8_e4m3fn (~6x faster than .t().contiguous())."""
+    m, n = w_fp8.shape
+    out = torch.empty((n, m), device=w_fp8.device, dtype=w_fp8.dtype)
+    grid = (triton.cdiv(m, 64), triton.cdiv(n, 64))
+    _transpose_fp8_kernel[grid](w_fp8, out, m, n, BLOCK_M=64, BLOCK_N=64, num_warps=4)
+    return out
+
+
+def dequant_row_fp8_bf16(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    m, k = q.shape
+    out = torch.empty((m, k), device=q.device, dtype=torch.bfloat16)
+    block_k = 1024
+    _dequant_row_fp8_bf16_kernel[(m, triton.cdiv(k, block_k))](q, s, out, K=k, BLOCK_K=block_k, num_warps=4)
+    return out
+
+
 def quant_row_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if x_2d.stride(-1) != 1:
         x_2d = x_2d.contiguous()
     m, k = x_2d.shape
     q = torch.empty((m, k), device=x_2d.device, dtype=_FP8_DTYPE)
     s = torch.empty((m,), device=x_2d.device, dtype=torch.float32)
-    block_k = min(2048, triton.next_power_of_2(k))
-    _quant_row_fp8_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=4)
+    if k <= 8192:
+        block_k = triton.next_power_of_2(k)
+        num_warps = 2 if block_k <= 512 else (4 if block_k <= 2048 else 8)
+        _quant_row_fp8_1pass_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=num_warps)
+    else:
+        block_k = 4096
+        _quant_row_fp8_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=8)
     return q, s
 
 
@@ -125,7 +202,7 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
         orig_shape = ctx.orig_shape
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
         dy_fp8, dy_s = quant_row_fp8(dy_2d)
-        w_t_rm = w_fp8.t().contiguous()
+        w_t_rm = transpose_fp8_contiguous(w_fp8)
         dx_2d = torch._scaled_mm(
             dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
         )
@@ -204,7 +281,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         d_lora_a = None
         if ctx.needs_input_grad[6]:
             if ctx.xl_is_fp8:
-                xl_2d = xl_fp8.to(torch.bfloat16) * xl_s.to(torch.bfloat16).unsqueeze(1)
+                xl_2d = dequant_row_fp8_bf16(xl_fp8, xl_s)
             d_lora_a = torch.mm(dh_2d.t(), xl_2d)
             if d_lora_a.dtype != ctx.lora_a_dtype:
                 d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
@@ -213,7 +290,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         dx_lora = None
         if ctx.needs_input_grad[0]:
             dy_fp8, dy_s = quant_row_fp8(dy_2d)
-            w_t_rm = w_fp8.t().contiguous()
+            w_t_rm = transpose_fp8_contiguous(w_fp8)
             dx_2d = torch._scaled_mm(
                 dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
             )
@@ -363,7 +440,7 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
         sc_f = float(softcap) if has_softcap else 1.0
         inv_sc_scaled = (float(logit_scale) / sc_f) if has_softcap else float(logit_scale)
         # Transpose lm_head weight [V, H] -> [H, V] once per step across all chunks!
-        w_t_rm = w_fp8.t().contiguous()
+        w_t_rm = transpose_fp8_contiguous(w_fp8)
 
         for start in range(0, m_total, eff_chunk):
             end = min(start + eff_chunk, m_total)
@@ -545,7 +622,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if module.bias is not None and module.bias.requires_grad:
             continue
         out_f, in_f = w.shape
-        if out_f < 256 or in_f < 256 or in_f % 16 != 0 or out_f % 16 != 0:
+        if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         with torch.no_grad():
             scale_scalar = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12)
