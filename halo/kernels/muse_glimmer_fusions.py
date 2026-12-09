@@ -19,6 +19,8 @@ from halo.env import env_flag
 from halo.kernels.frozen_fp8_linear_sm120 import (
     add_bitpack_dropout_bwd_inplace,
     bitpack_dropout_fwd,
+    dequant_fp8_bitpack_masked_bf16,
+    dequant_row_fp8_bf16,
     quant_row_fp8,
     transpose_fp8_contiguous,
 )
@@ -313,13 +315,14 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             gu_2d, out_2d, gu_2d.stride(0), out_2d.stride(0), I=i_dim, BLOCK=block, num_warps=4
         )
         gu_fp8, gu_s = quant_row_fp8(gu_2d)
+        # Save already-computed a_fp8/a_s (26 MiB) instead of BF16 xl_g + xl_u (104 MiB) -> frees 4.06 GiB across 52 layers.
         ctx.save_for_backward(
             gu_fp8,
             gu_s,
-            xl_g,
+            a_fp8,
+            a_s,
             mask_g,
             h_g,
-            xl_u,
             mask_u,
             h_u,
             w_gu_fp8,
@@ -346,10 +349,10 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
         (
             gu_fp8,
             gu_s,
-            xl_g,
+            a_fp8,
+            a_s,
             mask_g,
             h_g,
-            xl_u,
             mask_u,
             h_u,
             w_gu_fp8,
@@ -386,6 +389,11 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             dh_g.mul_(ctx.scale_g)
         d_la_g = None
         if ctx.needs_input_grad[4]:
+            xl_g = (
+                dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, mask_g, ctx.drop_g)
+                if ctx.drop_g > 0.0
+                else dequant_row_fp8_bf16(a_fp8, a_s)
+            )
             d_la_g = torch.mm(dh_g.t(), xl_g)
             if d_la_g.dtype != ctx.la_g_dtype:
                 d_la_g = d_la_g.to(ctx.la_g_dtype)
@@ -402,6 +410,11 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             dh_u.mul_(ctx.scale_u)
         d_la_u = None
         if ctx.needs_input_grad[8]:
+            xl_u = (
+                dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, mask_u, ctx.drop_u)
+                if ctx.drop_u > 0.0
+                else dequant_row_fp8_bf16(a_fp8, a_s)
+            )
             d_la_u = torch.mm(dh_u.t(), xl_u)
             if d_la_u.dtype != ctx.la_u_dtype:
                 d_la_u = d_la_u.to(ctx.la_u_dtype)

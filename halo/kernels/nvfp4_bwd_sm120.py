@@ -39,8 +39,7 @@ def _quant_nvfp4_swizzled_dyn_kernel(
 
     blk = tl.arange(0, 4)[:, None]
     pair = tl.arange(0, 8)[None, :]
-    even_offs = blk * 16 + pair * 2
-    odd_offs = even_offs + 1
+    cols64 = tl.arange(0, 64)
     out_offs = blk * 8 + pair
     s_offs = tl.arange(0, 4)
 
@@ -48,8 +47,8 @@ def _quant_nvfp4_swizzled_dyn_kernel(
         row = pid_r * ROWS_PER_CTA + r_off
         valid_row = row < M
         in_row = x_ptr + row * stride_xm + k_base
-        xe = tl.load(in_row + even_offs, mask=valid_row, other=0.0).to(tl.float32) * boost
-        xo = tl.load(in_row + odd_offs, mask=valid_row, other=0.0).to(tl.float32) * boost
+        x64 = tl.load(in_row + cols64, mask=valid_row, other=0.0).to(tl.float32) * boost
+        xe, xo = tl.split(tl.reshape(x64, (4, 8, 2)))
 
         amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
         scale_fp8 = tl.clamp(amax / 6.0, 1e-12, 448.0).to(tl.float8e4nv)
@@ -104,10 +103,10 @@ def quant_nvfp4_swizzled_dyn(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     g_amax = x_2d.abs().amax().float().clamp_min(1e-12)
     q = torch.empty((m_pad, k // 2), device=x_2d.device, dtype=torch.uint8)
     s = torch.empty((m_pad, k // 16), device=x_2d.device, dtype=torch.float8_e4m3fn)
-    rows_per_cta = 4
+    rows_per_cta = 8
     grid = (m_pad // rows_per_cta, k // 64)
     _quant_nvfp4_swizzled_dyn_kernel[grid](
-        x_2d, q, s, g_amax, x_2d.stride(0), m, K=k, ROWS_PER_CTA=rows_per_cta, num_warps=4
+        x_2d, q, s, g_amax, x_2d.stride(0), m, K=k, ROWS_PER_CTA=rows_per_cta, num_warps=2
     )
     return q.view(_NVFP4_DTYPE), s, g_amax, m
 

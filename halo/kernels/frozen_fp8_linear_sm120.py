@@ -201,11 +201,19 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
         w_fp8, scale_bwd = ctx.saved_tensors
         orig_shape = ctx.orig_shape
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
-        dy_fp8, dy_s = quant_row_fp8(dy_2d)
-        w_t_rm = transpose_fp8_contiguous(w_fp8)
-        dx_2d = torch._scaled_mm(
-            dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
-        )
+        nvfp4_bwd = getattr(w_fp8, "_halo_nvfp4_bwd", None)
+        if nvfp4_bwd is not None:
+            from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_dx  # noqa: PLC0415
+
+            w_bwd_q, s_bwd, w_inv_boost = nvfp4_bwd
+            dx_2d, dx_scale = nvfp4_bwd_dx(dy_2d, w_bwd_q, s_bwd, w_inv_boost)
+            dx_2d.mul_(dx_scale.to(torch.bfloat16))
+        else:
+            dy_fp8, dy_s = quant_row_fp8(dy_2d)
+            w_t_rm = transpose_fp8_contiguous(w_fp8)
+            dx_2d = torch._scaled_mm(
+                dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
+            )
         return dx_2d.reshape(*orig_shape), None, None, None, None
 
 
@@ -311,6 +319,46 @@ def add_bitpack_dropout_bwd_inplace(
     )
 
 
+@triton.jit
+def _dequant_fp8_bitpack_masked_bf16_kernel(
+    q_ptr,
+    s_ptr,
+    mask_ptr,
+    out_ptr,
+    n_elems,
+    K: tl.constexpr,
+    inv_keep,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
+    packed = tl.load(mask_ptr + pid * BLOCK_BYTES + tid)
+    for b in tl.static_range(8):
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
+        row = offs // K
+        s = tl.load(s_ptr + row, mask=valid, other=0.0)
+        q = tl.load(q_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        keep = ((packed >> b) & 1) != 0
+        val = tl.where(keep, (q * s) * inv_keep, 0.0).to(tl.bfloat16)
+        tl.store(out_ptr + offs, val, mask=valid)
+
+
+def dequant_fp8_bitpack_masked_bf16(
+    q: torch.Tensor, s: torch.Tensor, mask: torch.Tensor, p: float
+) -> torch.Tensor:
+    m, k = q.shape
+    out = torch.empty((m, k), device=q.device, dtype=torch.bfloat16)
+    n_elems = m * k
+    block_bytes = 256
+    n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+    _dequant_fp8_bitpack_masked_bf16_kernel[(n_tiles,)](
+        q, s, mask, out, n_elems, K=k, inv_keep=float(1.0 / (1.0 - p)), BLOCK_BYTES=block_bytes, num_warps=4
+    )
+    return out
+
+
 class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
     """Fused single-layout FP8 frozen base + BF16 LoRA addmm + 1-bit bit-packed dropout."""
 
@@ -344,13 +392,8 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         lora_b_bf16 = lora_b_w if lora_b_w.dtype == torch.bfloat16 else lora_b_w.to(torch.bfloat16)
         h_2d = F.linear(xl_2d, lora_a_bf16)
         torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
-        if k_size >= 16384:
-            xl_fp8, xl_s = (a_fp8, a_s) if drop_p == 0.0 else quant_row_fp8(xl_2d)
-            ctx.save_for_backward(xl_fp8, xl_s, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
-            ctx.xl_is_fp8 = True
-        else:
-            ctx.save_for_backward(xl_2d, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
-            ctx.xl_is_fp8 = False
+        # Always save the already-computed rowwise FP8 input (a_fp8, a_s) instead of BF16 xl_2d (50% less VRAM, 0 extra quant).
+        ctx.save_for_backward(a_fp8, a_s, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
         ctx.lora_a_dtype = lora_a_w.dtype
         ctx.lora_b_dtype = lora_b_w.dtype
         ctx.scaling = scaling
@@ -361,12 +404,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         _clear_quant_cache()
-        if ctx.xl_is_fp8:
-            xl_fp8, xl_s, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
-            xl_2d = None
-        else:
-            xl_2d, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
-            xl_fp8 = xl_s = None
+        a_fp8, a_s, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
         scaling = ctx.scaling
         orig_shape = ctx.orig_shape
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
@@ -385,8 +423,10 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
 
         d_lora_a = None
         if ctx.needs_input_grad[5]:
-            if ctx.xl_is_fp8:
-                xl_2d = dequant_row_fp8_bf16(xl_fp8, xl_s)
+            if ctx.drop_p > 0.0:
+                xl_2d = dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, drop_mask, ctx.drop_p)
+            else:
+                xl_2d = dequant_row_fp8_bf16(a_fp8, a_s)
             d_lora_a = torch.mm(dh_2d.t(), xl_2d)
             if d_lora_a.dtype != ctx.lora_a_dtype:
                 d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
@@ -756,7 +796,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
             continue
         with torch.no_grad():
             nvfp4_bwd = None
-            if in_f >= 16384 and out_f >= 4096:
+            if in_f >= 4096 and out_f >= 4096 and out_f <= 65536:
                 from halo.kernels.nvfp4_bwd_sm120 import pack_weight_bwd_nvfp4  # noqa: PLC0415
 
                 nvfp4_bwd = pack_weight_bwd_nvfp4(w.data)
