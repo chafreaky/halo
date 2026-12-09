@@ -256,14 +256,18 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             from halo.kernels.frozen_fp8_linear_sm120 import (  # noqa: PLC0415
                 chunked_frozen_head_ce_bf16,
                 chunked_frozen_head_ce_fp8,
+                has_fp8_head_meta,
             )
 
             base_model = base_transformers_model(model)
             model_type = getattr(getattr(base_model, "config", None), "model_type", None)
             lm_head = getattr(base_model, "lm_head", None)
-            use_fp8_head = lm_head is not None and getattr(lm_head.weight, "dtype", None) == torch.float8_e4m3fn
+            use_fp8_head = lm_head is not None and (
+                getattr(lm_head.weight, "dtype", None) == torch.float8_e4m3fn or has_fp8_head_meta(lm_head.weight)
+            )
             use_bf16_head = (
-                lm_head is not None
+                not use_fp8_head
+                and lm_head is not None
                 and model_type == "qwen3"
                 and getattr(lm_head.weight, "dtype", None) == torch.bfloat16
                 and not lm_head.weight.requires_grad
@@ -278,24 +282,30 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     if num_items_in_batch is not None
                     else None
                 )
-                if use_bf16_head:
-                    ce_res = chunked_frozen_head_ce_bf16(
-                        hidden,
-                        lm_head.weight,
-                        shift_labels,
-                        loss_denominator=denom,
-                        chunk_size=1024,
-                    )
-                else:
-                    from halo.models.head_transform import MuseHeadTransform  # noqa: PLC0415
+                if use_fp8_head:
+                    if model_type == "muse_glimmer":
+                        from halo.models.head_transform import MuseHeadTransform  # noqa: PLC0415
 
-                    head_tf = MuseHeadTransform.transform(base_model.config)
+                        head_tf = MuseHeadTransform.transform(base_model.config)
+                        logit_scale = head_tf.logit_scale if head_tf.logit_scale is not None else 1.0
+                        softcap = head_tf.softcap
+                    else:
+                        logit_scale = 1.0
+                        softcap = None
                     ce_res = chunked_frozen_head_ce_fp8(
                         hidden,
                         lm_head.weight,
                         shift_labels,
-                        logit_scale=head_tf.logit_scale if head_tf.logit_scale is not None else 1.0,
-                        softcap=head_tf.softcap,
+                        logit_scale=logit_scale,
+                        softcap=softcap,
+                        loss_denominator=denom,
+                        chunk_size=1024,
+                    )
+                else:
+                    ce_res = chunked_frozen_head_ce_bf16(
+                        hidden,
+                        lm_head.weight,
+                        shift_labels,
                         loss_denominator=denom,
                         chunk_size=1024,
                     )

@@ -702,6 +702,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
 def _fused_softcap_ce_fp8_kernel(
     logits_bf16_ptr,
     labels_ptr,
+    w_row_scale_ptr,
     out_fp8_ptr,
     out_scale_ptr,
     out_loss_ptr,
@@ -712,9 +713,10 @@ def _fused_softcap_ce_fp8_kernel(
     softcap,
     inv_softcap_scaled,
     HAS_SOFTCAP: tl.constexpr,
+    HAS_ROW_SCALE: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Fused 2-pass BF16 (logit_scale + optional softcap) + online CE + exact FP8 d_logits quant."""
+    """Fused 2-pass BF16 (logit_scale + optional softcap) + online CE + exact per-row/tensor FP8 d_logits quant."""
     row = tl.program_id(0).to(tl.int64)
     label = tl.load(labels_ptr + row)
     columns = tl.arange(0, BLOCK_V)
@@ -733,13 +735,14 @@ def _fused_softcap_ce_fp8_kernel(
     in_row_ptr = logits_bf16_ptr + row * logits_stride
 
     x_tgt = tl.load(in_row_ptr + label).to(tl.float32)
+    ws_tgt = tl.load(w_row_scale_ptr + label) if HAS_ROW_SCALE else 1.0
     if HAS_SOFTCAP:
         t_tgt = libdevice.tanh(x_tgt * inv_softcap_scaled)
         z_tgt = t_tgt * softcap
-        deriv_tgt = (1.0 - t_tgt * t_tgt) * (softcap * inv_softcap_scaled)
+        deriv_tgt = (1.0 - t_tgt * t_tgt) * (softcap * inv_softcap_scaled) * ws_tgt
     else:
         z_tgt = x_tgt * inv_softcap_scaled
-        deriv_tgt = inv_softcap_scaled
+        deriv_tgt = inv_softcap_scaled * ws_tgt
 
     running_max = -float("inf")
     running_exp_sum = 0.0
@@ -749,13 +752,14 @@ def _fused_softcap_ce_fp8_kernel(
         offs = block * BLOCK_V + columns
         valid = offs < vocab
         x = tl.load(in_row_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        ws = tl.load(w_row_scale_ptr + offs, mask=valid, other=0.0) if HAS_ROW_SCALE else 1.0
         if HAS_SOFTCAP:
             t = libdevice.tanh(x * inv_softcap_scaled)
             z = tl.where(valid, t * softcap, -float("inf"))
-            deriv = (1.0 - t * t) * (softcap * inv_softcap_scaled)
+            deriv = (1.0 - t * t) * (softcap * inv_softcap_scaled) * ws
         else:
             z = tl.where(valid, x * inv_softcap_scaled, -float("inf"))
-            deriv = inv_softcap_scaled
+            deriv = inv_softcap_scaled * ws
         tile_max = tl.max(z, 0)
         tile_argmax = tl.min(tl.where(valid & (z == tile_max), offs, vocab), 0)
         next_max = tl.maximum(running_max, tile_max)
@@ -787,13 +791,14 @@ def _fused_softcap_ce_fp8_kernel(
         offs = block * BLOCK_V + columns
         valid = offs < vocab
         x = tl.load(in_row_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        ws = tl.load(w_row_scale_ptr + offs, mask=valid, other=0.0) if HAS_ROW_SCALE else 1.0
         if HAS_SOFTCAP:
             t = libdevice.tanh(x * inv_softcap_scaled)
             z = t * softcap
-            deriv = (1.0 - t * t) * (softcap * inv_softcap_scaled)
+            deriv = (1.0 - t * t) * (softcap * inv_softcap_scaled) * ws
         else:
             z = x * inv_softcap_scaled
-            deriv = inv_softcap_scaled
+            deriv = inv_softcap_scaled * ws
         p = tl.where(valid, tl.exp(z - running_max) * inv_exp_sum, 0.0)
         ce_grad = tl.where(offs == label, p - 1.0, p)
         transformed = ce_grad * deriv * row_norm_scale
@@ -855,9 +860,11 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
             dl_s = dl_s_buf[:m_pad]
             row_loss = torch.empty((m_chunk,), device=hidden.device, dtype=torch.float32)
             row_correct = torch.empty((m_chunk,), device=hidden.device, dtype=torch.int32)
+            has_row_scale = bool(getattr(w_fp8, "_halo_head_per_row", False))
             _fused_softcap_ce_fp8_kernel[(m_chunk,)](
                 logits_bf16,
                 y,
+                scale_fwd.squeeze(0),
                 dl_fp8,
                 dl_s,
                 row_loss,
@@ -868,6 +875,7 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
                 softcap=sc_f,
                 inv_softcap_scaled=inv_sc_scaled,
                 HAS_SOFTCAP=has_softcap,
+                HAS_ROW_SCALE=has_row_scale,
                 BLOCK_V=4096,
                 num_warps=8,
             )
@@ -1180,7 +1188,17 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         if w.data_ptr() in embed_ptrs:
-            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens and exact chunked_frozen_head_ce_bf16.
+            # Tied lm_head (e.g. Qwen3-4B): keep embed_tokens BF16 intact, store a separate per-row FP8 head copy.
+            if out_f > 65536 and module.bias is None:
+                with torch.no_grad():
+                    scale_row = (w.data.abs().amax(dim=1).float() / _FP8_MAX).clamp_min(1e-12)
+                    w_fp8 = (w.data.float() / scale_row[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+                    w_fp8._halo_head_per_row = True
+                    scale_fwd = scale_row.view(1, out_f).contiguous()
+                    scale_bwd = torch.ones((1, in_f), device=w.device, dtype=torch.float32)
+                    _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
+                    module._halo_fp8_tied_head = (w_fp8, scale_fwd, scale_bwd)
+                    quantized += 1
             continue
         with torch.no_grad():
             nvfp4_bwd = None

@@ -185,7 +185,67 @@ class SFTCUDAGraphRunner:
 
         for p, sg in zip(trainable, static_grads, strict=True):
             p.grad = sg
+        self._install_opt_cudagraph(trainer, device)
         advance_dropout_seed(device)
         graph.replay()
         logger.info("Captured SFT full-step CUDA Graph for shape %s", sig)
         return static_loss.detach()
+
+    def _install_opt_cudagraph(self, trainer, device) -> None:
+        """Capture fused AdamW optimizer.step() into a CUDA Graph once static_grads are bound."""
+        opt = getattr(trainer, "optimizer", None)
+        if opt is None:
+            return
+        inner = getattr(opt, "optimizer", opt)
+        if (
+            not isinstance(inner, torch.optim.AdamW)
+            or getattr(inner, "_halo_opt_cg_installed", False)
+            or not inner.param_groups
+            or not all(bool(g.get("fused", False)) for g in inner.param_groups)
+        ):
+            return
+        orig_step = inner.step
+        state: dict[str, Any] = {"graph": None, "static_lrs": None, "disabled": False}
+
+        def _cg_step(closure=None):
+            if closure is not None or state["disabled"]:
+                return orig_step(closure=closure)
+            # Ensure every trainable param still points to its captured static grad buffer.
+            for p, sg in zip(self.trainable_params, self.static_grads, strict=True):
+                if p.grad is not sg:
+                    return orig_step()
+            if state["graph"] is None:
+                try:
+                    static_lrs = []
+                    for g in inner.param_groups:
+                        g["capturable"] = True
+                        lr = g["lr"]
+                        slr = lr if (torch.is_tensor(lr) and lr.is_cuda) else torch.tensor(float(lr), device=device, dtype=torch.float32)
+                        g["lr"] = slr
+                        static_lrs.append(slr)
+                    torch.cuda.synchronize(device)
+                    og = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(og):
+                        orig_step()
+                    state["graph"] = og
+                    state["static_lrs"] = static_lrs
+                    og.replay()
+                    logger.info("Captured fused AdamW optimizer.step() CUDA Graph (%d param groups)", len(static_lrs))
+                    return None
+                except Exception as exc:
+                    logger.warning("Optimizer CUDA Graph capture failed (%s); using eager AdamW", exc)
+                    state["disabled"] = True
+                    for g in inner.param_groups:
+                        if torch.is_tensor(g["lr"]):
+                            g["lr"] = float(g["lr"].item())
+                    return orig_step()
+            for g, slr in zip(inner.param_groups, state["static_lrs"], strict=True):
+                lr = g["lr"]
+                if lr is not slr:
+                    slr.fill_(float(lr))
+                    g["lr"] = slr
+            state["graph"].replay()
+            return None
+
+        inner.step = _cg_step
+        inner._halo_opt_cg_installed = True
