@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
 import torch
 
@@ -20,6 +21,8 @@ FUSE_FLASH_REL_CUDA = env_flag("HALO_INKLING_FLASH_REL_CUDA", True)
 
 _EXT = None
 _EXT_FAILED = False
+_EXT_LOCK = threading.Lock()
+_PRECOMPILE_STARTED = False
 
 _CUDA_SRC = r"""
 #include <torch/extension.h>
@@ -1345,28 +1348,58 @@ def get_flash_rel_cuda_ext(device: torch.device):
     if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
         _EXT_FAILED = True
         return None
-    try:
-        from torch.utils.cpp_extension import load_inline  # noqa: PLC0415
+    with _EXT_LOCK:
+        if _EXT is not None:
+            return _EXT
+        if _EXT_FAILED:
+            return None
+        try:
+            from torch.utils.cpp_extension import load_inline  # noqa: PLC0415
 
-        build_dir = os.environ.get("HALO_CUDA_EXT_BUILD_DIR", "/tmp/halo_flash_rel_sm120_ext")
-        os.makedirs(build_dir, exist_ok=True)
-        _EXT = load_inline(
-            name="halo_flash_rel_attn_sm120",
-            cpp_sources=_CPP_SRC,
-            cuda_sources=_CUDA_SRC,
-            functions=[
-                "flash_rel_attn_fwd_cuda",
-                "flash_rel_attn_bwd_dq_drel_cuda",
-                "flash_rel_attn_bwd_dkdv_cuda",
-                "gqa_reduce_dkdv_cuda",
-            ],
-            extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_120"],
-            build_directory=build_dir,
-            verbose=False,
-        )
-        logger.info("Loaded native SM120 CUDA FlashRelAttn extension (46 KiB SMEM, 2 CTAs/SM)")
-        return _EXT
-    except Exception as exc:
-        logger.warning(f"Failed to compile SM120 CUDA FlashRelAttn extension, falling back to Triton: {exc}")
-        _EXT_FAILED = True
-        return None
+            build_dir = os.environ.get("HALO_CUDA_EXT_BUILD_DIR", "/tmp/halo_flash_rel_sm120_ext")
+            os.makedirs(build_dir, exist_ok=True)
+            _EXT = load_inline(
+                name="halo_flash_rel_attn_sm120",
+                cpp_sources=_CPP_SRC,
+                cuda_sources=_CUDA_SRC,
+                functions=[
+                    "flash_rel_attn_fwd_cuda",
+                    "flash_rel_attn_bwd_dq_drel_cuda",
+                    "flash_rel_attn_bwd_dkdv_cuda",
+                    "gqa_reduce_dkdv_cuda",
+                ],
+                extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_120", "-t=4"],
+                build_directory=build_dir,
+                verbose=False,
+            )
+            logger.info("Loaded native SM120 CUDA FlashRelAttn extension (46 KiB SMEM, 2 CTAs/SM)")
+            return _EXT
+        except Exception as exc:
+            logger.warning(f"Failed to compile SM120 CUDA FlashRelAttn extension, falling back to Triton: {exc}")
+            _EXT_FAILED = True
+            return None
+
+
+def start_flash_rel_cuda_precompile() -> None:
+    """Overlap SM120 CUDA FlashRelAttn nvcc JIT with model weight loading on idle CPU cores."""
+    global _PRECOMPILE_STARTED
+    if (
+        not FUSE_FLASH_REL_CUDA
+        or _EXT is not None
+        or _EXT_FAILED
+        or _PRECOMPILE_STARTED
+        or os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+    ):
+        return
+    try:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (12, 0):
+            return
+    except Exception:
+        return
+    _PRECOMPILE_STARTED = True
+    threading.Thread(
+        target=get_flash_rel_cuda_ext,
+        args=(torch.device("cuda", 0),),
+        name="halo-flash-rel-cuda-jit",
+        daemon=True,
+    ).start()
