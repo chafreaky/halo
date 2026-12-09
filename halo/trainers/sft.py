@@ -135,6 +135,13 @@ class _SM120FP8LoRACallback(TrainerCallback):
         from halo.kernels.frozen_fp8_linear_sm120 import quantize_frozen_linears_single_fp8  # noqa: PLC0415
         from halo.kernels.muse_glimmer_fusions import fuse_muse_gate_up_fp8, patch_muse_glimmer_fusions  # noqa: PLC0415
 
+        tokens = int(getattr(args, "max_length", 4096) or 4096) * int(args.per_device_train_batch_size)
+        if tokens > 32768:
+            # For >32K tokens (e.g., 64K max-batch), skip extra 13.9 GiB NVFP4 backward weights to maximize headroom.
+            import halo.kernels.nvfp4_bwd_sm120 as _nvfp4_mod  # noqa: PLC0415
+
+            _nvfp4_mod.FUSE_SM120_NVFP4_BWD = False
+
         patch_muse_glimmer_fusions(model)
         quantized = fuse_muse_gate_up_fp8(model)
         quantized += quantize_frozen_linears_single_fp8(model)
@@ -145,11 +152,15 @@ class _SM120FP8LoRACallback(TrainerCallback):
             return
         free_b, total_b = torch.cuda.mem_get_info()
         free_gib = free_b / (1024**3)
-        tokens = int(getattr(args, "max_length", 4096) or 4096) * int(args.per_device_train_batch_size)
-        # With fused Triton RMSNorm + SwiGLU (FP8 gu_2d) + 1-bit LoRA dropout + FP8 saved inputs: ~0.64 GiB/layer/4k.
-        per_layer_gib = 0.72 * (tokens / 4096.0)
-        budget_gib = max(0.0, free_gib - 10.0)
-        n_disable = min(len(layers), int(budget_gib / max(per_layer_gib, 0.05)))
+        scale_4k = tokens / 4096.0
+        # Exact activation budget:
+        # - 6.5 GiB AdamW states + CUDA safety headroom
+        # - 2.64 * scale_4k GiB for 52 GC-boundary layer inputs + 1.50 * scale_4k GiB transient single-layer workspace
+        # - 0.78 * scale_4k GiB incremental cost per layer switched from GC-ON to GC-OFF
+        fixed_overhead_gib = 6.5 + 4.14 * scale_4k
+        budget_gib = max(0.0, free_gib - fixed_overhead_gib)
+        extra_per_layer_gib = 0.78 * scale_4k
+        n_disable = min(len(layers), int(budget_gib / max(extra_per_layer_gib, 0.05)))
         for idx in range(n_disable):
             if hasattr(layers[idx], "gradient_checkpointing"):
                 layers[idx].gradient_checkpointing = False
