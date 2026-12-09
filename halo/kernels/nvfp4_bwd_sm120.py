@@ -90,17 +90,42 @@ def _quant_nvfp4_swizzled_dyn_kernel(
         tl.store(q_ptr + row * (K // 2) + pid_kt * 32 + out_offs, packed)
 
 
-def nvfp4_bwd_available() -> bool:
-    return bool(FUSE_SM120_NVFP4_BWD and _NVFP4_DTYPE is not None and torch.cuda.is_available())
+@triton.jit
+def _absmax_bf16_kernel(x_ptr, out_i32_ptr, n_elems, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elems
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    m = tl.max(tl.abs(x), 0)
+    # Non-negative IEEE-754 float32 preserves total order when bitcast to int32.
+    tl.atomic_max(out_i32_ptr, m.to(tl.int32, bitcast=True))
+
+
+def fast_absmax_f32(x: torch.Tensor) -> torch.Tensor:
+    """Single-pass zero-allocation absmax returning a 1-element float32 CUDA tensor (no CPU sync)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    n = x.numel()
+    out_i32 = torch.zeros((1,), device=x.device, dtype=torch.int32)
+    block = 4096
+    _absmax_bf16_kernel[(triton.cdiv(n, block),)](x, out_i32, n, BLOCK=block, num_warps=8)
+    return out_i32.view(torch.float32)
+
+
+def nvfp4_bwd_available(device: torch.device | None = None) -> bool:
+    if not (FUSE_SM120_NVFP4_BWD and _NVFP4_DTYPE is not None and torch.cuda.is_available()):
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    return cap[0] in (10, 12)
 
 
 def quant_nvfp4_swizzled_dyn(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Quantize [M, K] BF16 -> swizzled NVFP4 with exact dynamic tensor amax (zero CPU sync)."""
+    """Quantize [M, K] BF16 -> swizzled NVFP4 with exact dynamic tensor amax (zero CPU sync, zero temp abs)."""
     if x_2d.stride(-1) != 1:
         x_2d = x_2d.contiguous()
     m, k = x_2d.shape
     m_pad = ((m + 127) // 128) * 128
-    g_amax = x_2d.abs().amax().float().clamp_min(1e-12)
+    g_amax = fast_absmax_f32(x_2d).squeeze(0)
     q = torch.empty((m_pad, k // 2), device=x_2d.device, dtype=torch.uint8)
     s = torch.empty((m_pad, k // 16), device=x_2d.device, dtype=torch.float8_e4m3fn)
     rows_per_cta = 8
@@ -113,14 +138,14 @@ def quant_nvfp4_swizzled_dyn(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Te
 
 def pack_weight_bwd_nvfp4(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float] | None:
     """Pack [N, K] BF16 weight's transpose [K, N] into NVFP4 for zero-transpose backward dx."""
-    if not nvfp4_bwd_available():
+    if not nvfp4_bwd_available(w_bf16.device):
         return None
     n, k = w_bf16.shape
     if n % 128 != 0 or k % 128 != 0:
         return None
     w_t = w_bf16.t().contiguous()
     w_bwd_q, s_bwd, g_amax, _ = quant_nvfp4_swizzled_dyn(w_t)
-    w_inv_boost = float(g_amax.item()) / _TARGET_MAX
+    w_inv_boost = max(float(g_amax.item()), 1e-12) / _TARGET_MAX
     return w_bwd_q, s_bwd, w_inv_boost
 
 

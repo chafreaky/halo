@@ -786,7 +786,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
             or not w.is_cuda
             or w.dtype != torch.bfloat16
             or w.ndim != 2
-            or torch.cuda.get_device_capability(w.device) != (12, 0)
+            or torch.cuda.get_device_capability(w.device)[0] < 9
         ):
             continue
         if module.bias is not None and module.bias.requires_grad:

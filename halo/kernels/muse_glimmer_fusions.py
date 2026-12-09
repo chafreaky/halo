@@ -221,15 +221,45 @@ class _FusedSwiGLU(torch.autograd.Function):
 
 
 @triton.jit
-def _swiglu_fwd_2d_kernel(gu_ptr, out_ptr, stride_gum, stride_om, I: tl.constexpr, BLOCK: tl.constexpr):
+def _swiglu_fwd_quant_fp8_kernel(
+    gu_ptr,
+    out_ptr,
+    gu_fp8_ptr,
+    gu_s_ptr,
+    stride_gum,
+    stride_om,
+    I: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fused SwiGLU forward + rowwise FP8 quantization of gu_2d (eliminates 1 full HBM pass over [M, 2*I])."""
     row = tl.program_id(0).to(tl.int64)
-    col_blk = tl.program_id(1).to(tl.int64)
-    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
-    mask = cols < I
-    g = tl.load(gu_ptr + row * stride_gum + cols, mask=mask, other=0.0).to(tl.float32)
-    u = tl.load(gu_ptr + row * stride_gum + I + cols, mask=mask, other=0.0).to(tl.float32)
-    out = (g * tl.sigmoid(g)) * u
-    tl.store(out_ptr + row * stride_om + cols, out.to(tl.bfloat16), mask=mask)
+    gu_row = gu_ptr + row * stride_gum
+    out_row = out_ptr + row * stride_om
+    q_row = gu_fp8_ptr + row * (2 * I)
+
+    amax = 0.0
+    for c_off in range(0, I, BLOCK):
+        cols = c_off + tl.arange(0, BLOCK)
+        mask = cols < I
+        g = tl.load(gu_row + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gu_row + I + cols, mask=mask, other=0.0).to(tl.float32)
+        out = (g * tl.sigmoid(g)) * u
+        tl.store(out_row + cols, out.to(tl.bfloat16), mask=mask)
+        amax = tl.maximum(amax, tl.maximum(tl.max(tl.abs(g), 0), tl.max(tl.abs(u), 0)))
+
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    inv_scale = 1.0 / scale
+    tl.store(gu_s_ptr + row, scale)
+
+    for c_off in range(0, I, BLOCK):
+        cols = c_off + tl.arange(0, BLOCK)
+        mask = cols < I
+        g = tl.load(gu_row + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gu_row + I + cols, mask=mask, other=0.0).to(tl.float32)
+        qg = tl.clamp(g * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+        qu = tl.clamp(u * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(q_row + cols, qg, mask=mask)
+        tl.store(q_row + I + cols, qu, mask=mask)
 
 
 @triton.jit
@@ -310,11 +340,11 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
         torch.addmm(gu_2d[:, i_dim:], h_u, lb_u_bf16.t(), beta=1.0, alpha=scale_u, out=gu_2d[:, i_dim:])
 
         out_2d = torch.empty((m, i_dim), device=x.device, dtype=torch.bfloat16)
-        block = 1024
-        _swiglu_fwd_2d_kernel[(m, triton.cdiv(i_dim, block))](
-            gu_2d, out_2d, gu_2d.stride(0), out_2d.stride(0), I=i_dim, BLOCK=block, num_warps=4
+        gu_fp8 = torch.empty((m, 2 * i_dim), device=x.device, dtype=torch.float8_e4m3fn)
+        gu_s = torch.empty((m,), device=x.device, dtype=torch.float32)
+        _swiglu_fwd_quant_fp8_kernel[(m,)](
+            gu_2d, out_2d, gu_fp8, gu_s, gu_2d.stride(0), out_2d.stride(0), I=i_dim, BLOCK=2048, num_warps=8
         )
-        gu_fp8, gu_s = quant_row_fp8(gu_2d)
         # Save already-computed a_fp8/a_s (26 MiB) instead of BF16 xl_g + xl_u (104 MiB) -> frees 4.06 GiB across 52 layers.
         ctx.save_for_backward(
             gu_fp8,
@@ -478,7 +508,7 @@ def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
             or ub.bias is not None
             or wg.shape != wu.shape
             or not wg.is_cuda
-            or torch.cuda.get_device_capability(wg.device) != (12, 0)
+            or torch.cuda.get_device_capability(wg.device)[0] < 9
         ):
             continue
         i_dim, h_dim = wg.shape
