@@ -894,9 +894,6 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
-    from halo.kernels.inkling2_flash_rel_attn_cuda import start_flash_rel_cuda_precompile  # noqa: PLC0415
-
-    start_flash_rel_cuda_precompile()
     register_kernel_warmup(quantize_frozen_inkling_experts_fp8)
     register_kernel_warmup(_warm_expert_activation)
     register_kernel_warmup(_warm_unweighted_rms_norm)
