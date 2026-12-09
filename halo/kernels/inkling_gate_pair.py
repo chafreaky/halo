@@ -13,7 +13,7 @@ import triton.language as tl
 
 from halo.env import env_flag
 
-STAGE_GATE_PAIR = env_flag("HALO_INKLING_GATE_PAIR")
+STAGE_GATE_PAIR = env_flag("HALO_INKLING_GATE_PAIR", True)
 
 
 @triton.jit

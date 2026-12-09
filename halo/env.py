@@ -120,7 +120,7 @@ def nccl_timeout() -> timedelta:
 
 def inkling_retained_layers() -> bool:
     """Allow measured, single-GPU decoder-tape retention inside an Inkling reentrant SFT checkpoint."""
-    return env_flag("HALO_INKLING_RETAINED_LAYERS")
+    return env_flag("HALO_INKLING_RETAINED_LAYERS", True)
 
 
 def weight_sync_gather_ahead() -> int:
