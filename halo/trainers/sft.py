@@ -145,9 +145,10 @@ class _SM120FP8LoRACallback(TrainerCallback):
         free_b, total_b = torch.cuda.mem_get_info()
         free_gib = free_b / (1024**3)
         tokens = int(getattr(args, "max_length", 4096) or 4096) * int(args.per_device_train_batch_size)
-        # With fused Triton RMSNorm + SwiGLU + FP8 down_proj saved input: ~0.95 GiB/layer per 4096 tokens.
-        per_layer_gib = 1.00 * (tokens / 4096.0)
-        budget_gib = max(0.0, free_gib - 10.0)
+        # With fused Triton RMSNorm + SwiGLU + FP8 down_proj saved input: ~1.12 GiB/layer per 4096 tokens
+        # (including PEFT lora_dropout uint8 masks).
+        per_layer_gib = 1.18 * (tokens / 4096.0)
+        budget_gib = max(0.0, free_gib - 11.0)
         n_disable = min(len(layers), int(budget_gib / max(per_layer_gib, 0.05)))
         for idx in range(n_disable):
             if hasattr(layers[idx], "gradient_checkpointing"):
