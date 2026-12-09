@@ -24,6 +24,7 @@ from halo.env import env_flag
 logger = logging.getLogger(__name__)
 
 FUSE_SM120_FP8_LORA = env_flag("HALO_SM120_FP8_LORA", True)
+SAVE_BF16_LORA_ACT = False
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 
@@ -616,8 +617,14 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         lora_b_bf16 = lora_b_w if lora_b_w.dtype == torch.bfloat16 else lora_b_w.to(torch.bfloat16)
         h_2d = F.linear(xl_2d, lora_a_bf16)
         torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
-        # Always save the already-computed rowwise FP8 input (a_fp8, a_s) instead of BF16 xl_2d (50% less VRAM, 0 extra quant).
-        ctx.save_for_backward(a_fp8, a_s, drop_mask, h_2d, w_fp8, scale_fwd, scale_bwd, lora_a_bf16, lora_b_bf16)
+        if SAVE_BF16_LORA_ACT:
+            # Save exact BF16 xl_2d directly when VRAM allows (eliminates backward FP8 dequant kernel & error).
+            ctx.save_for_backward(xl_2d, drop_mask, h_2d, w_fp8, scale_fwd, scale_bwd, lora_a_bf16, lora_b_bf16)
+            ctx.saved_bf16 = True
+        else:
+            # Save the already-computed rowwise FP8 input (a_fp8, a_s) instead of BF16 xl_2d (50% less VRAM, 0 extra quant).
+            ctx.save_for_backward(a_fp8, a_s, drop_mask, h_2d, w_fp8, scale_fwd, scale_bwd, lora_a_bf16, lora_b_bf16)
+            ctx.saved_bf16 = False
         ctx.lora_a_dtype = lora_a_w.dtype
         ctx.lora_b_dtype = lora_b_w.dtype
         ctx.scaling = scaling
@@ -628,7 +635,12 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         _clear_quant_cache()
-        a_fp8, a_s, drop_mask, h_2d, w_fp8, scale_fwd, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+        if ctx.saved_bf16:
+            xl_2d, drop_mask, h_2d, w_fp8, scale_fwd, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+            a_fp8 = a_s = None
+        else:
+            a_fp8, a_s, drop_mask, h_2d, w_fp8, scale_fwd, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+            xl_2d = None
         scaling = ctx.scaling
         orig_shape = ctx.orig_shape
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
@@ -647,10 +659,11 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
 
         d_lora_a = None
         if ctx.needs_input_grad[5]:
-            if ctx.drop_p > 0.0:
-                xl_2d = dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, drop_mask, ctx.drop_p)
-            else:
-                xl_2d = dequant_row_fp8_bf16(a_fp8, a_s)
+            if xl_2d is None:
+                if ctx.drop_p > 0.0:
+                    xl_2d = dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, drop_mask, ctx.drop_p)
+                else:
+                    xl_2d = dequant_row_fp8_bf16(a_fp8, a_s)
             d_lora_a = torch.mm(dh_2d.t(), xl_2d)
             if d_lora_a.dtype != ctx.lora_a_dtype:
                 d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
@@ -879,6 +892,145 @@ class _ChunkedFrozenFP8HeadCE(torch.autograd.Function):
         return grad_hidden * grad_loss.to(grad_hidden.dtype), None, None, None, None, None, None, None, None
 
 
+@triton.jit
+def _fused_ce_bf16_inplace_kernel(
+    logits_bf16_ptr,
+    labels_ptr,
+    out_loss_ptr,
+    out_correct_ptr,
+    norm_scale_ptr,
+    logits_stride,
+    vocab: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Exact 2-pass BF16 online CE + in-place BF16 d_logits (zero extra VRAM, CUDA-Graph-safe)."""
+    row = tl.program_id(0).to(tl.int64)
+    label = tl.load(labels_ptr + row)
+    columns = tl.arange(0, BLOCK_V)
+    row_ptr = logits_bf16_ptr + row * logits_stride
+    if label == -100:
+        tl.store(out_loss_ptr + row, 0.0)
+        tl.store(out_correct_ptr + row, 0)
+        zero_bf16 = tl.zeros((BLOCK_V,), dtype=tl.bfloat16)
+        for block in range(tl.cdiv(vocab, BLOCK_V)):
+            offs = block * BLOCK_V + columns
+            tl.store(row_ptr + offs, zero_bf16, mask=offs < vocab)
+        return
+
+    row_norm_scale = tl.load(norm_scale_ptr)
+    z_tgt = tl.load(row_ptr + label).to(tl.float32)
+
+    running_max = -float("inf")
+    running_exp_sum = 0.0
+    running_argmax = vocab
+    for block in range(tl.cdiv(vocab, BLOCK_V)):
+        offs = block * BLOCK_V + columns
+        valid = offs < vocab
+        z = tl.where(valid, tl.load(row_ptr + offs, mask=valid, other=0.0).to(tl.float32), -float("inf"))
+        tile_max = tl.max(z, 0)
+        tile_argmax = tl.min(tl.where(valid & (z == tile_max), offs, vocab), 0)
+        next_max = tl.maximum(running_max, tile_max)
+        old_scale = tl.exp(running_max - next_max)
+        exps = tl.exp(z - next_max)
+        running_exp_sum = running_exp_sum * old_scale + tl.sum(exps, 0)
+        running_argmax = tl.where(
+            tile_max > running_max,
+            tile_argmax,
+            tl.where(tile_max == running_max, tl.minimum(running_argmax, tile_argmax), running_argmax),
+        )
+        running_max = next_max
+
+    lse = running_max + tl.log(running_exp_sum)
+    tl.store(out_loss_ptr + row, lse - z_tgt)
+    tl.store(out_correct_ptr + row, tl.where(running_argmax == label, 1, 0))
+    inv_exp_sum = 1.0 / running_exp_sum
+
+    for block in range(tl.cdiv(vocab, BLOCK_V)):
+        offs = block * BLOCK_V + columns
+        valid = offs < vocab
+        z = tl.load(row_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        p = tl.where(valid, tl.exp(z - running_max) * inv_exp_sum, 0.0)
+        ce_grad = tl.where(offs == label, p - 1.0, p) * row_norm_scale
+        tl.store(row_ptr + offs, ce_grad.to(tl.bfloat16), mask=valid)
+
+
+class _ChunkedFrozenBF16HeadCE(torch.autograd.Function):
+    """Exact BF16 chunked lm_head + in-place CE (zero logits materialization, 0% head error, CUDA-Graph-safe)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        w_bf16: torch.Tensor,
+        labels: torch.Tensor,
+        loss_denominator: torch.Tensor | None,
+        chunk_size: int,
+    ):
+        flat_h = hidden.reshape(-1, hidden.shape[-1])
+        flat_y = labels.reshape(-1)
+        m_total, hidden_dim = flat_h.shape
+        vocab = w_bf16.shape[0]
+        valid_count = (flat_y != -100).sum().to(torch.float32)
+        denom = (
+            loss_denominator.to(device=hidden.device, dtype=torch.float32)
+            if loss_denominator is not None
+            else valid_count
+        )
+        norm_scale = torch.where(denom > 0.0, 1.0 / denom.clamp_min(1.0), torch.zeros_like(denom))
+        loss_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
+        correct_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
+        grad_hidden = torch.empty((m_total, hidden_dim), device=hidden.device, dtype=hidden.dtype)
+        eff_chunk = max(16, (chunk_size // 16) * 16)
+        logits_buf = torch.empty((min(eff_chunk, m_total), vocab), device=hidden.device, dtype=torch.bfloat16)
+
+        for start in range(0, m_total, eff_chunk):
+            end = min(start + eff_chunk, m_total)
+            m_chunk = end - start
+            y = flat_y[start:end].contiguous()
+            h_chunk = flat_h[start:end]
+            logits = logits_buf[:m_chunk]
+            torch.mm(h_chunk, w_bf16.t(), out=logits)
+            row_loss = torch.empty((m_chunk,), device=hidden.device, dtype=torch.float32)
+            row_correct = torch.empty((m_chunk,), device=hidden.device, dtype=torch.int32)
+            _fused_ce_bf16_inplace_kernel[(m_chunk,)](
+                logits,
+                y,
+                row_loss,
+                row_correct,
+                norm_scale,
+                logits.stride(0),
+                vocab=vocab,
+                BLOCK_V=4096,
+                num_warps=8,
+            )
+            loss_sum.add_(row_loss.sum())
+            correct_sum.add_(row_correct.sum().to(torch.float32))
+            torch.mm(logits, w_bf16, out=grad_hidden[start:end])
+
+        ctx.save_for_backward(grad_hidden.view_as(hidden))
+        ctx.mark_non_differentiable(correct_sum, valid_count)
+        return loss_sum / denom.clamp_min(1.0), correct_sum / valid_count.clamp_min(1.0)
+
+    @staticmethod
+    def backward(ctx, grad_loss, _grad_acc):
+        (grad_hidden,) = ctx.saved_tensors
+        if grad_loss is None:
+            return None, None, None, None, None
+        return grad_hidden * grad_loss.to(grad_hidden.dtype), None, None, None, None
+
+
+def chunked_frozen_head_ce_bf16(
+    hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels: torch.Tensor,
+    loss_denominator: torch.Tensor | None = None,
+    chunk_size: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if hidden.dtype != torch.bfloat16 or lm_head_weight.dtype != torch.bfloat16 or lm_head_weight.requires_grad:
+        return None
+    return _ChunkedFrozenBF16HeadCE.apply(hidden, lm_head_weight, labels, loss_denominator, int(chunk_size))
+
+
 def has_fp8_head_meta(lm_head_weight: torch.Tensor | None) -> bool:
     return lm_head_weight is not None and lm_head_weight.data_ptr() in _FP8_SINGLE_META
 
@@ -1028,16 +1180,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         if w.data_ptr() in embed_ptrs:
-            # Tied lm_head (e.g. Qwen3-4B): keep embed_tokens BF16 intact, store a separate FP8 head copy for chunked CE.
-            if out_f > 65536 and module.bias is None:
-                with torch.no_grad():
-                    scale_scalar = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12)
-                    w_fp8 = (w.data.float() / scale_scalar).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
-                    scale_fwd = scale_scalar.expand(1, out_f).contiguous()
-                    scale_bwd = scale_scalar.expand(1, in_f).contiguous()
-                    _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
-                    module._halo_fp8_tied_head = (w_fp8, scale_fwd, scale_bwd)
-                    quantized += 1
+            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens and exact chunked_frozen_head_ce_bf16.
             continue
         with torch.no_grad():
             nvfp4_bwd = None
