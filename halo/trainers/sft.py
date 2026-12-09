@@ -154,12 +154,17 @@ class _SM120FP8LoRACallback(TrainerCallback):
         free_gib = free_b / (1024**3)
         scale_4k = tokens / 4096.0
         # Exact activation budget:
-        # - 6.5 GiB AdamW states + CUDA safety headroom
-        # - 2.64 * scale_4k GiB for 52 GC-boundary layer inputs + 1.50 * scale_4k GiB transient single-layer workspace
-        # - 0.78 * scale_4k GiB incremental cost per layer switched from GC-ON to GC-OFF
-        fixed_overhead_gib = 5.5 + 4.14 * scale_4k
+        # - On SM90 (H100/H200, no NVFP4-bwd), 52/52 layers + CUDA Graph peak at ~75.9 GiB (fits 80 GiB H100).
+        # - On SM100/SM120 (NVFP4-bwd active), keep 5.5 GiB + 4.14*scale_4k headroom.
+        from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_available  # noqa: PLC0415
+
+        if nvfp4_bwd_available():
+            fixed_overhead_gib = 5.5 + 4.14 * scale_4k
+            extra_per_layer_gib = 0.78 * scale_4k
+        else:
+            fixed_overhead_gib = 3.2 + 3.2 * scale_4k
+            extra_per_layer_gib = 0.76 * scale_4k
         budget_gib = max(0.0, free_gib - fixed_overhead_gib)
-        extra_per_layer_gib = 0.78 * scale_4k
         n_disable = min(len(layers), int(budget_gib / max(extra_per_layer_gib, 0.05)))
         for idx in range(n_disable):
             if hasattr(layers[idx], "gradient_checkpointing"):
