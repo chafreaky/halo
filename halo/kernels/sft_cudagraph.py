@@ -15,7 +15,7 @@ import torch
 
 from halo.env import env_flag
 from halo.kernels.frozen_fp8_linear_sm120 import advance_dropout_seed, clear_quant_cache
-from halo.models.utils import base_transformers_model
+from halo.models.introspection.unwrapping import base_transformers_model
 
 logger = logging.getLogger(__name__)
 
