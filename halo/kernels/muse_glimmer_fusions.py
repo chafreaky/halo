@@ -18,6 +18,7 @@ import triton.language as tl
 from halo.env import env_flag
 from halo.kernels.frozen_fp8_linear_sm120 import (
     add_bitpack_dropout_bwd_inplace,
+    add_bitpack_dropout_dual_bwd_inplace,
     bitpack_dropout_fwd,
     dequant_fp8_bitpack_masked_bf16,
     dequant_row_fp8_bf16,
@@ -221,45 +222,15 @@ class _FusedSwiGLU(torch.autograd.Function):
 
 
 @triton.jit
-def _swiglu_fwd_quant_fp8_kernel(
-    gu_ptr,
-    out_ptr,
-    gu_fp8_ptr,
-    gu_s_ptr,
-    stride_gum,
-    stride_om,
-    I: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Fused SwiGLU forward + rowwise FP8 quantization of gu_2d (eliminates 1 full HBM pass over [M, 2*I])."""
+def _swiglu_fwd_2d_kernel(gu_ptr, out_ptr, stride_gum, stride_om, I: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    gu_row = gu_ptr + row * stride_gum
-    out_row = out_ptr + row * stride_om
-    q_row = gu_fp8_ptr + row * (2 * I)
-
-    amax = 0.0
-    for c_off in range(0, I, BLOCK):
-        cols = c_off + tl.arange(0, BLOCK)
-        mask = cols < I
-        g = tl.load(gu_row + cols, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(gu_row + I + cols, mask=mask, other=0.0).to(tl.float32)
-        out = (g * tl.sigmoid(g)) * u
-        tl.store(out_row + cols, out.to(tl.bfloat16), mask=mask)
-        amax = tl.maximum(amax, tl.maximum(tl.max(tl.abs(g), 0), tl.max(tl.abs(u), 0)))
-
-    scale = tl.maximum(amax / 448.0, 1e-12)
-    inv_scale = 1.0 / scale
-    tl.store(gu_s_ptr + row, scale)
-
-    for c_off in range(0, I, BLOCK):
-        cols = c_off + tl.arange(0, BLOCK)
-        mask = cols < I
-        g = tl.load(gu_row + cols, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(gu_row + I + cols, mask=mask, other=0.0).to(tl.float32)
-        qg = tl.clamp(g * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
-        qu = tl.clamp(u * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
-        tl.store(q_row + cols, qg, mask=mask)
-        tl.store(q_row + I + cols, qu, mask=mask)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < I
+    g = tl.load(gu_ptr + row * stride_gum + cols, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(gu_ptr + row * stride_gum + I + cols, mask=mask, other=0.0).to(tl.float32)
+    out = (g * tl.sigmoid(g)) * u
+    tl.store(out_ptr + row * stride_om + cols, out.to(tl.bfloat16), mask=mask)
 
 
 @triton.jit
@@ -340,11 +311,11 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
         torch.addmm(gu_2d[:, i_dim:], h_u, lb_u_bf16.t(), beta=1.0, alpha=scale_u, out=gu_2d[:, i_dim:])
 
         out_2d = torch.empty((m, i_dim), device=x.device, dtype=torch.bfloat16)
-        gu_fp8 = torch.empty((m, 2 * i_dim), device=x.device, dtype=torch.float8_e4m3fn)
-        gu_s = torch.empty((m,), device=x.device, dtype=torch.float32)
-        _swiglu_fwd_quant_fp8_kernel[(m,)](
-            gu_2d, out_2d, gu_fp8, gu_s, gu_2d.stride(0), out_2d.stride(0), I=i_dim, BLOCK=2048, num_warps=8
+        block = 1024
+        _swiglu_fwd_2d_kernel[(m, triton.cdiv(i_dim, block))](
+            gu_2d, out_2d, gu_2d.stride(0), out_2d.stride(0), I=i_dim, BLOCK=block, num_warps=4
         )
+        gu_fp8, gu_s = quant_row_fp8(gu_2d)
         # Save already-computed a_fp8/a_s (26 MiB) instead of BF16 xl_g + xl_u (104 MiB) -> frees 4.06 GiB across 52 layers.
         ctx.save_for_backward(
             gu_fp8,
@@ -457,25 +428,52 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
 
                 w_bwd_q, s_bwd, w_inv_boost = nvfp4_bwd
                 dx_2d, dx_scale = nvfp4_bwd_dx(d_gu_2d, w_bwd_q, s_bwd, w_inv_boost)
-                if ctx.drop_g > 0.0:
-                    add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g, dx_scale=dx_scale)
+                if ctx.drop_g > 0.0 and ctx.drop_u > 0.0:
+                    add_bitpack_dropout_dual_bwd_inplace(
+                        dx_2d,
+                        torch.mm(dh_g, la_g_bf16),
+                        mask_g,
+                        ctx.drop_g,
+                        torch.mm(dh_u, la_u_bf16),
+                        mask_u,
+                        ctx.drop_u,
+                        dx_scale=dx_scale,
+                    )
                 else:
-                    dx_2d.mul_(dx_scale.to(torch.bfloat16))
-                    torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+                    if ctx.drop_g > 0.0:
+                        add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g, dx_scale=dx_scale)
+                    else:
+                        dx_2d.mul_(dx_scale.to(torch.bfloat16))
+                        torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+                    if ctx.drop_u > 0.0:
+                        add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_u, la_u_bf16), mask_u, ctx.drop_u)
+                    else:
+                        torch.addmm(dx_2d, dh_u, la_u_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             else:
                 d_gu_fp8, d_gu_s = quant_row_fp8(d_gu_2d)
                 w_t_rm = transpose_fp8_contiguous(w_gu_fp8)
                 dx_2d = torch._scaled_mm(
                     d_gu_fp8, w_t_rm.t(), scale_a=d_gu_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
                 )
-                if ctx.drop_g > 0.0:
-                    add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g)
+                if ctx.drop_g > 0.0 and ctx.drop_u > 0.0:
+                    add_bitpack_dropout_dual_bwd_inplace(
+                        dx_2d,
+                        torch.mm(dh_g, la_g_bf16),
+                        mask_g,
+                        ctx.drop_g,
+                        torch.mm(dh_u, la_u_bf16),
+                        mask_u,
+                        ctx.drop_u,
+                    )
                 else:
-                    torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
-            if ctx.drop_u > 0.0:
-                add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_u, la_u_bf16), mask_u, ctx.drop_u)
-            else:
-                torch.addmm(dx_2d, dh_u, la_u_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+                    if ctx.drop_g > 0.0:
+                        add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g)
+                    else:
+                        torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+                    if ctx.drop_u > 0.0:
+                        add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_u, la_u_bf16), mask_u, ctx.drop_u)
+                    else:
+                        torch.addmm(dx_2d, dh_u, la_u_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             dx = dx_2d.reshape(*orig_shape)
 
         return dx, None, None, None, d_la_g, d_lb_g, None, None, d_la_u, d_lb_u, None, None

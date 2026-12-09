@@ -294,6 +294,69 @@ def bitpack_dropout_fwd(x_2d: torch.Tensor, p: float) -> tuple[torch.Tensor, tor
     return out, mask
 
 
+@triton.jit
+def _add_bitpack_dropout_dual_bwd_kernel(
+    dx_ptr,
+    dl1_ptr,
+    mask1_ptr,
+    dl2_ptr,
+    mask2_ptr,
+    dx_scale_ptr,
+    n_elems,
+    inv_keep1,
+    inv_keep2,
+    HAS_DX_SCALE: tl.constexpr,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
+    p1 = tl.load(mask1_ptr + pid * BLOCK_BYTES + tid)
+    p2 = tl.load(mask2_ptr + pid * BLOCK_BYTES + tid)
+    dx_s = tl.load(dx_scale_ptr).to(tl.float32) if HAS_DX_SCALE else 1.0
+    for b in tl.static_range(8):
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
+        dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32) * dx_s
+        k1 = ((p1 >> b) & 1) != 0
+        k2 = ((p2 >> b) & 1) != 0
+        d1 = tl.load(dl1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        d2 = tl.load(dl2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        out = dx + tl.where(k1, d1 * inv_keep1, 0.0) + tl.where(k2, d2 * inv_keep2, 0.0)
+        tl.store(dx_ptr + offs, out.to(tl.bfloat16), mask=valid)
+
+
+def add_bitpack_dropout_dual_bwd_inplace(
+    dx_2d: torch.Tensor,
+    dl1_2d: torch.Tensor,
+    mask1: torch.Tensor,
+    p1: float,
+    dl2_2d: torch.Tensor,
+    mask2: torch.Tensor,
+    p2: float,
+    dx_scale: torch.Tensor | None = None,
+) -> None:
+    n_elems = dx_2d.numel()
+    block_bytes = 256
+    n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+    has_s = dx_scale is not None
+    s_arg = dx_scale if has_s else dx_2d
+    _add_bitpack_dropout_dual_bwd_kernel[(n_tiles,)](
+        dx_2d,
+        dl1_2d,
+        mask1,
+        dl2_2d,
+        mask2,
+        s_arg,
+        n_elems,
+        float(1.0 / (1.0 - p1)),
+        float(1.0 / (1.0 - p2)),
+        HAS_DX_SCALE=has_s,
+        BLOCK_BYTES=block_bytes,
+        num_warps=4,
+    )
+
+
 def add_bitpack_dropout_bwd_inplace(
     dx_2d: torch.Tensor,
     dx_lora_2d: torch.Tensor,

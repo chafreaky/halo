@@ -91,24 +91,30 @@ def _quant_nvfp4_swizzled_dyn_kernel(
 
 
 @triton.jit
-def _absmax_bf16_kernel(x_ptr, out_i32_ptr, n_elems, BLOCK: tl.constexpr):
+def _absmax_bf16_grid_kernel(x_ptr, out_i32_ptr, n_elems, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elems
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    m = tl.max(tl.abs(x), 0)
+    stride = tl.num_programs(0).to(tl.int64) * BLOCK
+    local_max = 0.0
+    off = pid * BLOCK
+    while off < n_elems:
+        offs = off + tl.arange(0, BLOCK)
+        mask = offs < n_elems
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        local_max = tl.maximum(local_max, tl.max(tl.abs(x), 0))
+        off += stride
     # Non-negative IEEE-754 float32 preserves total order when bitcast to int32.
-    tl.atomic_max(out_i32_ptr, m.to(tl.int32, bitcast=True))
+    tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
 
 
 def fast_absmax_f32(x: torch.Tensor) -> torch.Tensor:
-    """Single-pass zero-allocation absmax returning a 1-element float32 CUDA tensor (no CPU sync)."""
+    """Grid-strided zero-allocation absmax (<=376 atomics, zero contention, zero CPU sync)."""
     if not x.is_contiguous():
         x = x.contiguous()
     n = x.numel()
     out_i32 = torch.zeros((1,), device=x.device, dtype=torch.int32)
     block = 4096
-    _absmax_bf16_kernel[(triton.cdiv(n, block),)](x, out_i32, n, BLOCK=block, num_warps=8)
+    n_ctas = min(376, triton.cdiv(n, block))
+    _absmax_bf16_grid_kernel[(n_ctas,)](x, out_i32, n, BLOCK=block, num_warps=8)
     return out_i32.view(torch.float32)
 
 

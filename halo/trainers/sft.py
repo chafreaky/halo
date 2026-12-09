@@ -157,7 +157,7 @@ class _SM120FP8LoRACallback(TrainerCallback):
         # - 6.5 GiB AdamW states + CUDA safety headroom
         # - 2.64 * scale_4k GiB for 52 GC-boundary layer inputs + 1.50 * scale_4k GiB transient single-layer workspace
         # - 0.78 * scale_4k GiB incremental cost per layer switched from GC-ON to GC-OFF
-        fixed_overhead_gib = 6.0 + 4.14 * scale_4k
+        fixed_overhead_gib = 5.5 + 4.14 * scale_4k
         budget_gib = max(0.0, free_gib - fixed_overhead_gib)
         extra_per_layer_gib = 0.78 * scale_4k
         n_disable = min(len(layers), int(budget_gib / max(extra_per_layer_gib, 0.05)))
