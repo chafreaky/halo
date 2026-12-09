@@ -127,18 +127,22 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
         import triton  # noqa: PLC0415
         from halo.kernels.chunked_frozen_head_metrics import (  # noqa: PLC0415
             METRIC_BLOCK_V,
+            fused_softcap_ce_fp8_kernel,
             mutated_gradient_metrics_kernel,
             quant_row_fp8_pad_from_scale_kernel,
             softcap_bf16_to_fp32_kernel,
         )
 
         vocab = weight.shape[0]
+        use_fused_fp8_ce = is_fp8_weight and fuse_epilogue
+        eff_chunk_size = max(chunk_size, 1024) if use_fused_fp8_ce else chunk_size
+        eff_chunk_size = min(eff_chunk_size, flat_hidden.shape[0])
         if is_fp8_weight:
             from halo.kernels.grouped_mm_fp8_sm120 import quant_row_fp8  # noqa: PLC0415
 
             w_fp8_pad, w_fp8_t, w_scale_out, w_scale_in = fp8_meta
             vocab_pad = w_fp8_pad.shape[0]
-            buf_rows = ((chunk_size + 15) // 16) * 16
+            buf_rows = ((eff_chunk_size + 15) // 16) * 16
             dl_fp8_buf = torch.empty((buf_rows, vocab_pad), device=hidden.device, dtype=torch.float8_e4m3fn)
             dl_s_buf = torch.empty((buf_rows,), device=hidden.device, dtype=torch.float32)
             q_block_v = 2048
@@ -146,15 +150,16 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
         else:
             dl_s_buf = loss_sum
 
-        logits_buf = torch.empty((chunk_size, vocab), device=hidden.device, dtype=torch.float32)
-        tanh_buf = torch.empty((chunk_size, vocab), device=hidden.device, dtype=torch.bfloat16)
+        if not use_fused_fp8_ce:
+            logits_buf = torch.empty((eff_chunk_size, vocab), device=hidden.device, dtype=torch.float32)
+            tanh_buf = torch.empty((eff_chunk_size, vocab), device=hidden.device, dtype=torch.bfloat16)
         inv_softcap = 1.0 / float(softcap)
         softcap_f = float(softcap)
         sc_block_v = 2048
         sc_grid_v = triton.cdiv(vocab, sc_block_v)
 
-        for start in range(0, flat_hidden.shape[0], chunk_size):
-            end = min(start + chunk_size, flat_hidden.shape[0])
+        for start in range(0, flat_hidden.shape[0], eff_chunk_size):
+            end = min(start + eff_chunk_size, flat_hidden.shape[0])
             m_chunk = end - start
             y = flat_labels[start:end].contiguous()
             mask = y != -100
@@ -170,6 +175,45 @@ class _LigerChunkedFrozenHeadCE(torch.autograd.Function):
                 )[:m_chunk]
             else:
                 logits_bf16 = F.linear(flat_hidden[start:end], weight)
+
+            if use_fused_fp8_ce:
+                pad_m = (16 - (m_chunk % 16)) % 16
+                m_pad = m_chunk + pad_m
+                dl_fp8 = dl_fp8_buf[:m_pad]
+                dl_s = dl_s_buf[:m_pad]
+                row_loss = torch.empty((m_chunk,), device=hidden.device, dtype=torch.float32)
+                row_entropy = torch.empty((m_chunk,), device=hidden.device, dtype=torch.float32)
+                row_prediction = torch.empty((m_chunk,), device=hidden.device, dtype=torch.int32)
+                fused_softcap_ce_fp8_kernel[(m_chunk,)](
+                    logits_bf16,
+                    y,
+                    dl_fp8,
+                    dl_s,
+                    row_loss,
+                    row_entropy,
+                    row_prediction,
+                    metric_divisor,
+                    normalization_scale,
+                    logits_bf16.stride(0),
+                    vocab=vocab,
+                    vocab_pad=vocab_pad,
+                    softcap=softcap_f,
+                    inv_softcap=inv_softcap,
+                    BLOCK_V=METRIC_BLOCK_V,
+                    num_warps=8,
+                )
+                loss_sum.add_(row_loss.sum())
+                entropy_sum.add_((row_entropy * mask).sum())
+                correct_sum.add_(((row_prediction == y) & mask).sum())
+                count.add_(mask.sum())
+                if pad_m:
+                    dl_fp8[m_chunk:m_pad].zero_()
+                    dl_s[m_chunk:m_pad].fill_(1.0)
+                grad_hidden[start:end] = torch._scaled_mm(
+                    dl_fp8, w_fp8_t.t(), scale_a=dl_s.unsqueeze(1), scale_b=w_scale_in, out_dtype=torch.bfloat16
+                )[:m_chunk].to(hidden.dtype)
+                continue
+
             logits = logits_buf[:m_chunk]
             tanh_values = tanh_buf[:m_chunk]
             softcap_bf16_to_fp32_kernel[(m_chunk, sc_grid_v)](

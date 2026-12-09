@@ -220,11 +220,35 @@ def _warm_inkling2_message_gate(model: nn.Module) -> None:
             warm_inkling2_message_gate_mix(device, projection_outputs=True)
 
 
+class _FrozenBF16ToFP32RouterLinear(torch.autograd.Function):
+    """Run frozen BF16 router linear on BF16 Tensor Cores (FP32 accum), avoiding FP32 activation copies & SIMT SGEMM."""
+
+    @staticmethod
+    def forward(ctx, x_2d: torch.Tensor, w_bf16: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(w_bf16)
+        return F.linear(x_2d, w_bf16).float()
+
+    @staticmethod
+    def backward(ctx, grad_logits: torch.Tensor):
+        (w_bf16,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None
+        return torch.mm(grad_logits.to(w_bf16.dtype), w_bf16), None
+
+
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
-    flat = hidden_states.float().reshape(-1, self.hidden_dim)
-    logits = F.linear(flat, self.weight.float())
+    if (
+        hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and self.weight.dtype == torch.bfloat16
+        and not self.weight.requires_grad
+    ):
+        logits = _FrozenBF16ToFP32RouterLinear.apply(hidden_states.reshape(-1, self.hidden_dim), self.weight)
+    else:
+        flat = hidden_states.float().reshape(-1, self.hidden_dim)
+        logits = F.linear(flat, self.weight.float())
     scores = self.score_fn(logits)
     indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
     weights = scores.gather(1, indices)
