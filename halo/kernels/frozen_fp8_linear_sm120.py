@@ -209,14 +209,97 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
         return dx_2d.reshape(*orig_shape), None, None, None, None
 
 
+_DROPOUT_SEED = 0
+
+
+def _next_dropout_seed() -> int:
+    global _DROPOUT_SEED
+    if _DROPOUT_SEED == 0:
+        _DROPOUT_SEED = int(torch.initial_seed() & 0x7FFFFFFF) or 1337
+    _DROPOUT_SEED = (_DROPOUT_SEED + 1) & 0x7FFFFFFF
+    return _DROPOUT_SEED
+
+
+@triton.jit
+def _bitpack_dropout_fwd_kernel(
+    x_ptr,
+    out_ptr,
+    mask_ptr,
+    n_bytes,
+    p,
+    inv_keep,
+    seed,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    byte_offs = pid * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+    valid = byte_offs < n_bytes
+    elem_base = byte_offs * 8
+    packed = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
+    for b in tl.static_range(8):
+        offs = elem_base + b
+        x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        keep = tl.rand(seed, offs.to(tl.int32)) >= p
+        packed = packed | (keep.to(tl.uint8) << b)
+        y = tl.where(keep, x * inv_keep, 0.0).to(tl.bfloat16)
+        tl.store(out_ptr + offs, y, mask=valid)
+    tl.store(mask_ptr + byte_offs, packed, mask=valid)
+
+
+@triton.jit
+def _add_bitpack_dropout_bwd_kernel(
+    dx_ptr,
+    dx_lora_ptr,
+    mask_ptr,
+    n_bytes,
+    inv_keep,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    byte_offs = pid * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+    valid = byte_offs < n_bytes
+    elem_base = byte_offs * 8
+    packed = tl.load(mask_ptr + byte_offs, mask=valid, other=0)
+    for b in tl.static_range(8):
+        offs = elem_base + b
+        keep = ((packed >> b) & 1) != 0
+        dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        dl = tl.load(dx_lora_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        out = tl.where(keep, dx + dl * inv_keep, dx).to(tl.bfloat16)
+        tl.store(dx_ptr + offs, out, mask=valid)
+
+
+def bitpack_dropout_fwd(x_2d: torch.Tensor, p: float) -> tuple[torch.Tensor, torch.Tensor]:
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    n_elems = x_2d.numel()
+    n_bytes = n_elems // 8
+    out = torch.empty_like(x_2d)
+    mask = torch.empty((n_bytes,), device=x_2d.device, dtype=torch.uint8)
+    block_bytes = 128
+    grid = (triton.cdiv(n_bytes, block_bytes),)
+    _bitpack_dropout_fwd_kernel[grid](
+        x_2d, out, mask, n_bytes, float(p), float(1.0 / (1.0 - p)), _next_dropout_seed(), BLOCK_BYTES=block_bytes, num_warps=4
+    )
+    return out, mask
+
+
+def add_bitpack_dropout_bwd_inplace(dx_2d: torch.Tensor, dx_lora_2d: torch.Tensor, mask: torch.Tensor, p: float) -> None:
+    n_bytes = mask.numel()
+    block_bytes = 128
+    grid = (triton.cdiv(n_bytes, block_bytes),)
+    _add_bitpack_dropout_bwd_kernel[grid](
+        dx_2d, dx_lora_2d, mask, n_bytes, float(1.0 / (1.0 - p)), BLOCK_BYTES=block_bytes, num_warps=4
+    )
+
+
 class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
-    """Fused single-layout FP8 frozen base + BF16 LoRA addmm (supports exact dropout via x_lora)."""
+    """Fused single-layout FP8 frozen base + BF16 LoRA addmm + 1-bit bit-packed dropout."""
 
     @staticmethod
     def forward(
         ctx,
         x: torch.Tensor,
-        x_lora: torch.Tensor,
         w_fp8: torch.Tensor,
         scale_fwd: torch.Tensor,
         scale_bwd: torch.Tensor,
@@ -224,13 +307,17 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         lora_a_w: torch.Tensor,
         lora_b_w: torch.Tensor,
         scaling: float,
-        same_input: bool,
+        drop_p: float,
     ):
         orig_shape = x.shape
         k_size = orig_shape[-1]
         n_size = w_fp8.shape[0]
         x_2d = x.reshape(-1, k_size)
-        xl_2d = x_2d if same_input else x_lora.reshape(-1, k_size)
+        if drop_p > 0.0:
+            xl_2d, drop_mask = bitpack_dropout_fwd(x_2d, drop_p)
+        else:
+            xl_2d = x_2d
+            drop_mask = torch.empty(0, device=x.device, dtype=torch.uint8)
         a_fp8, a_s = _cached_quant_row_fp8(x_2d)
         out_2d = torch._scaled_mm(
             a_fp8, w_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, bias=bias, out_dtype=torch.bfloat16
@@ -240,34 +327,34 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         h_2d = F.linear(xl_2d, lora_a_bf16)
         torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
         if k_size >= 16384:
-            xl_fp8, xl_s = (a_fp8, a_s) if same_input else quant_row_fp8(xl_2d)
-            ctx.save_for_backward(xl_fp8, xl_s, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
+            xl_fp8, xl_s = (a_fp8, a_s) if drop_p == 0.0 else quant_row_fp8(xl_2d)
+            ctx.save_for_backward(xl_fp8, xl_s, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
             ctx.xl_is_fp8 = True
         else:
-            ctx.save_for_backward(xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
+            ctx.save_for_backward(xl_2d, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16)
             ctx.xl_is_fp8 = False
         ctx.lora_a_dtype = lora_a_w.dtype
         ctx.lora_b_dtype = lora_b_w.dtype
         ctx.scaling = scaling
         ctx.orig_shape = orig_shape
-        ctx.same_input = same_input
+        ctx.drop_p = drop_p
         return out_2d.reshape(*orig_shape[:-1], n_size)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         _clear_quant_cache()
         if ctx.xl_is_fp8:
-            xl_fp8, xl_s, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+            xl_fp8, xl_s, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
             xl_2d = None
         else:
-            xl_2d, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
+            xl_2d, drop_mask, h_2d, w_fp8, scale_bwd, lora_a_bf16, lora_b_bf16 = ctx.saved_tensors
             xl_fp8 = xl_s = None
         scaling = ctx.scaling
         orig_shape = ctx.orig_shape
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
 
         d_lora_b = None
-        if ctx.needs_input_grad[7]:
+        if ctx.needs_input_grad[6]:
             d_lora_b = torch.mm(dy_2d.t(), h_2d)
             if scaling != 1.0:
                 d_lora_b.mul_(scaling)
@@ -279,7 +366,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
             dh_2d.mul_(scaling)
 
         d_lora_a = None
-        if ctx.needs_input_grad[6]:
+        if ctx.needs_input_grad[5]:
             if ctx.xl_is_fp8:
                 xl_2d = dequant_row_fp8_bf16(xl_fp8, xl_s)
             d_lora_a = torch.mm(dh_2d.t(), xl_2d)
@@ -287,20 +374,20 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
                 d_lora_a = d_lora_a.to(ctx.lora_a_dtype)
 
         dx = None
-        dx_lora = None
         if ctx.needs_input_grad[0]:
             dy_fp8, dy_s = quant_row_fp8(dy_2d)
             w_t_rm = transpose_fp8_contiguous(w_fp8)
             dx_2d = torch._scaled_mm(
                 dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
             )
-            if ctx.same_input:
+            if ctx.drop_p > 0.0:
+                dx_lora_2d = torch.mm(dh_2d, lora_a_bf16)
+                add_bitpack_dropout_bwd_inplace(dx_2d, dx_lora_2d, drop_mask, ctx.drop_p)
+            else:
                 torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             dx = dx_2d.reshape(*orig_shape)
-        if (not ctx.same_input) and ctx.needs_input_grad[1]:
-            dx_lora = torch.mm(dh_2d, lora_a_bf16).reshape(*orig_shape)
 
-        return dx, dx_lora, None, None, None, None, d_lora_a, d_lora_b, None, None
+        return dx, None, None, None, None, d_lora_a, d_lora_b, None, None
 
 
 @triton.jit
@@ -587,20 +674,24 @@ def _patch_peft_lora_class(cls: type) -> None:
                     and lora_a.weight.dtype in (torch.bfloat16, torch.float32)
                     and lora_b.weight.dtype in (torch.bfloat16, torch.float32)
                 ):
-                    no_drop = isinstance(drop, nn.Identity) or getattr(drop, "p", 1.0) == 0.0
-                    x_lora = x if no_drop else drop(x)
-                    return _FrozenSingleFP8LoRALinear.apply(
-                        x,
-                        x_lora,
-                        w,
-                        w._halo_single_fp8_scale_fwd,
-                        w._halo_single_fp8_scale_bwd,
-                        self.base_layer.bias,
-                        lora_a.weight,
-                        lora_b.weight,
-                        float(self.scaling[adapter]),
-                        no_drop,
+                    no_drop = (
+                        (not self.training)
+                        or isinstance(drop, nn.Identity)
+                        or getattr(drop, "p", 1.0) == 0.0
                     )
+                    drop_p = 0.0 if no_drop else float(getattr(drop, "p", 0.0))
+                    if drop_p == 0.0 or x.numel() % 8 == 0:
+                        return _FrozenSingleFP8LoRALinear.apply(
+                            x,
+                            w,
+                            w._halo_single_fp8_scale_fwd,
+                            w._halo_single_fp8_scale_bwd,
+                            self.base_layer.bias,
+                            lora_a.weight,
+                            lora_b.weight,
+                            float(self.scaling[adapter]),
+                            drop_p,
+                        )
         return orig_forward(self, x, *args, **kwargs)
 
     cls.forward = _patched_lora_forward
