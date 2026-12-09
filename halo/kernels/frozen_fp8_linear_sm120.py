@@ -251,19 +251,22 @@ def _add_bitpack_dropout_bwd_kernel(
     dx_ptr,
     dx_lora_ptr,
     mask_ptr,
+    dx_scale_ptr,
     n_elems,
     inv_keep,
+    HAS_DX_SCALE: tl.constexpr,
     BLOCK_BYTES: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     tid = tl.arange(0, BLOCK_BYTES)
     tile_base = pid * (BLOCK_BYTES * 8)
     packed = tl.load(mask_ptr + pid * BLOCK_BYTES + tid)
+    dx_s = tl.load(dx_scale_ptr).to(tl.float32) if HAS_DX_SCALE else 1.0
     for b in tl.static_range(8):
         offs = tile_base + b * BLOCK_BYTES + tid
         valid = offs < n_elems
         keep = ((packed >> b) & 1) != 0
-        dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32) * dx_s
         dl = tl.load(dx_lora_ptr + offs, mask=valid, other=0.0).to(tl.float32)
         out = tl.where(keep, dx + dl * inv_keep, dx).to(tl.bfloat16)
         tl.store(dx_ptr + offs, out, mask=valid)
@@ -283,12 +286,28 @@ def bitpack_dropout_fwd(x_2d: torch.Tensor, p: float) -> tuple[torch.Tensor, tor
     return out, mask
 
 
-def add_bitpack_dropout_bwd_inplace(dx_2d: torch.Tensor, dx_lora_2d: torch.Tensor, mask: torch.Tensor, p: float) -> None:
+def add_bitpack_dropout_bwd_inplace(
+    dx_2d: torch.Tensor,
+    dx_lora_2d: torch.Tensor,
+    mask: torch.Tensor,
+    p: float,
+    dx_scale: torch.Tensor | None = None,
+) -> None:
     n_elems = dx_2d.numel()
     block_bytes = 256
     n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+    has_s = dx_scale is not None
+    s_arg = dx_scale if has_s else dx_2d
     _add_bitpack_dropout_bwd_kernel[(n_tiles,)](
-        dx_2d, dx_lora_2d, mask, n_elems, float(1.0 / (1.0 - p)), BLOCK_BYTES=block_bytes, num_warps=4
+        dx_2d,
+        dx_lora_2d,
+        mask,
+        s_arg,
+        n_elems,
+        float(1.0 / (1.0 - p)),
+        HAS_DX_SCALE=has_s,
+        BLOCK_BYTES=block_bytes,
+        num_warps=4,
     )
 
 
@@ -374,16 +393,29 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
 
         dx = None
         if ctx.needs_input_grad[0]:
-            dy_fp8, dy_s = quant_row_fp8(dy_2d)
-            w_t_rm = transpose_fp8_contiguous(w_fp8)
-            dx_2d = torch._scaled_mm(
-                dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
-            )
-            if ctx.drop_p > 0.0:
-                dx_lora_2d = torch.mm(dh_2d, lora_a_bf16)
-                add_bitpack_dropout_bwd_inplace(dx_2d, dx_lora_2d, drop_mask, ctx.drop_p)
+            nvfp4_bwd = getattr(w_fp8, "_halo_nvfp4_bwd", None)
+            if nvfp4_bwd is not None:
+                from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_dx  # noqa: PLC0415
+
+                w_bwd_q, s_bwd, w_inv_boost = nvfp4_bwd
+                dx_2d, dx_scale = nvfp4_bwd_dx(dy_2d, w_bwd_q, s_bwd, w_inv_boost)
+                if ctx.drop_p > 0.0:
+                    dx_lora_2d = torch.mm(dh_2d, lora_a_bf16)
+                    add_bitpack_dropout_bwd_inplace(dx_2d, dx_lora_2d, drop_mask, ctx.drop_p, dx_scale=dx_scale)
+                else:
+                    dx_2d.mul_(dx_scale.to(torch.bfloat16))
+                    torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             else:
-                torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+                dy_fp8, dy_s = quant_row_fp8(dy_2d)
+                w_t_rm = transpose_fp8_contiguous(w_fp8)
+                dx_2d = torch._scaled_mm(
+                    dy_fp8, w_t_rm.t(), scale_a=dy_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
+                )
+                if ctx.drop_p > 0.0:
+                    dx_lora_2d = torch.mm(dh_2d, lora_a_bf16)
+                    add_bitpack_dropout_bwd_inplace(dx_2d, dx_lora_2d, drop_mask, ctx.drop_p)
+                else:
+                    torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             dx = dx_2d.reshape(*orig_shape)
 
         return dx, None, None, None, None, d_lora_a, d_lora_b, None, None
@@ -723,6 +755,11 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         with torch.no_grad():
+            nvfp4_bwd = None
+            if in_f >= 16384 and out_f >= 4096:
+                from halo.kernels.nvfp4_bwd_sm120 import pack_weight_bwd_nvfp4  # noqa: PLC0415
+
+                nvfp4_bwd = pack_weight_bwd_nvfp4(w.data)
             scale_scalar = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12)
             w_fp8 = (w.data.float() / scale_scalar).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
             scale_fwd = scale_scalar.expand(1, out_f).contiguous()
@@ -731,6 +768,8 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
             w.data = w_fp8
             w._halo_single_fp8_scale_fwd = scale_fwd
             w._halo_single_fp8_scale_bwd = scale_bwd
+            if nvfp4_bwd is not None:
+                w._halo_nvfp4_bwd = nvfp4_bwd
             _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
             quantized += 1
     if quantized:

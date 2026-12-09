@@ -231,14 +231,24 @@ def _swiglu_fwd_2d_kernel(gu_ptr, out_ptr, stride_gum, stride_om, I: tl.constexp
 
 
 @triton.jit
-def _swiglu_bwd_packed_kernel(dy_ptr, gu_ptr, dgu_ptr, stride_dym, stride_gum, I: tl.constexpr, BLOCK: tl.constexpr):
+def _swiglu_bwd_packed_fp8_kernel(
+    dy_ptr,
+    gu_fp8_ptr,
+    gu_s_ptr,
+    dgu_ptr,
+    stride_dym,
+    stride_gum,
+    I: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     row = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1).to(tl.int64)
     cols = col_blk * BLOCK + tl.arange(0, BLOCK)
     mask = cols < I
+    s_row = tl.load(gu_s_ptr + row)
     dy = tl.load(dy_ptr + row * stride_dym + cols, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gu_ptr + row * stride_gum + cols, mask=mask, other=0.0).to(tl.float32)
-    u = tl.load(gu_ptr + row * stride_gum + I + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(gu_fp8_ptr + row * stride_gum + cols, mask=mask, other=0.0).to(tl.float32) * s_row
+    u = tl.load(gu_fp8_ptr + row * stride_gum + I + cols, mask=mask, other=0.0).to(tl.float32) * s_row
     s = tl.sigmoid(g)
     du = dy * (g * s)
     dg = dy * u * (s * (1.0 + g * (1.0 - s)))
@@ -302,8 +312,10 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
         _swiglu_fwd_2d_kernel[(m, triton.cdiv(i_dim, block))](
             gu_2d, out_2d, gu_2d.stride(0), out_2d.stride(0), I=i_dim, BLOCK=block, num_warps=4
         )
+        gu_fp8, gu_s = quant_row_fp8(gu_2d)
         ctx.save_for_backward(
-            gu_2d,
+            gu_fp8,
+            gu_s,
             xl_g,
             mask_g,
             h_g,
@@ -332,7 +344,8 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (
-            gu_2d,
+            gu_fp8,
+            gu_s,
             xl_g,
             mask_g,
             h_g,
@@ -353,10 +366,10 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             dy_2d = dy_2d.contiguous()
         m = dy_2d.shape[0]
 
-        d_gu_2d = torch.empty_like(gu_2d)
+        d_gu_2d = torch.empty((m, 2 * i_dim), device=dy_2d.device, dtype=torch.bfloat16)
         block = 1024
-        _swiglu_bwd_packed_kernel[(m, triton.cdiv(i_dim, block))](
-            dy_2d, gu_2d, d_gu_2d, dy_2d.stride(0), gu_2d.stride(0), I=i_dim, BLOCK=block, num_warps=4
+        _swiglu_bwd_packed_fp8_kernel[(m, triton.cdiv(i_dim, block))](
+            dy_2d, gu_fp8, gu_s, d_gu_2d, dy_2d.stride(0), gu_fp8.stride(0), I=i_dim, BLOCK=block, num_warps=4
         )
         dg_2d = d_gu_2d[:, :i_dim]
         du_2d = d_gu_2d[:, i_dim:]
@@ -395,15 +408,27 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
 
         dx = None
         if ctx.needs_input_grad[0]:
-            d_gu_fp8, d_gu_s = quant_row_fp8(d_gu_2d)
-            w_t_rm = transpose_fp8_contiguous(w_gu_fp8)
-            dx_2d = torch._scaled_mm(
-                d_gu_fp8, w_t_rm.t(), scale_a=d_gu_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
-            )
-            if ctx.drop_g > 0.0:
-                add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g)
+            nvfp4_bwd = getattr(w_gu_fp8, "_halo_nvfp4_bwd", None)
+            if nvfp4_bwd is not None:
+                from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_dx  # noqa: PLC0415
+
+                w_bwd_q, s_bwd, w_inv_boost = nvfp4_bwd
+                dx_2d, dx_scale = nvfp4_bwd_dx(d_gu_2d, w_bwd_q, s_bwd, w_inv_boost)
+                if ctx.drop_g > 0.0:
+                    add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g, dx_scale=dx_scale)
+                else:
+                    dx_2d.mul_(dx_scale.to(torch.bfloat16))
+                    torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             else:
-                torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+                d_gu_fp8, d_gu_s = quant_row_fp8(d_gu_2d)
+                w_t_rm = transpose_fp8_contiguous(w_gu_fp8)
+                dx_2d = torch._scaled_mm(
+                    d_gu_fp8, w_t_rm.t(), scale_a=d_gu_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
+                )
+                if ctx.drop_g > 0.0:
+                    add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g)
+                else:
+                    torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             if ctx.drop_u > 0.0:
                 add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_u, la_u_bf16), mask_u, ctx.drop_u)
             else:
@@ -447,9 +472,14 @@ def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
         if i_dim % 16 != 0 or h_dim % 16 != 0:
             continue
         with torch.no_grad():
+            from halo.kernels.nvfp4_bwd_sm120 import pack_weight_bwd_nvfp4  # noqa: PLC0415
+
             w_cat = torch.cat([wg.data, wu.data], dim=0)
+            nvfp4_bwd = pack_weight_bwd_nvfp4(w_cat)
             scale_s = (w_cat.abs().amax().float() / 448.0).clamp_min(1e-12)
             w_gu_fp8 = (w_cat.float() / scale_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            if nvfp4_bwd is not None:
+                w_gu_fp8._halo_nvfp4_bwd = nvfp4_bwd
             scale_fwd = scale_s.expand(1, 2 * i_dim).contiguous()
             scale_bwd = scale_s.expand(1, h_dim).contiguous()
             del w_cat
