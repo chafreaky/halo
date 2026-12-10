@@ -82,6 +82,7 @@ class _FP8FA4VarlenFwdBF16Bwd(torch.autograd.Function):
                     causal=causal,
                     window_size_left=window_size[0],
                     window_size_right=window_size[1],
+                    return_lse=True,
                 )
             else:
                 fwd_res = fac_i._flash_attn_fwd(
@@ -92,9 +93,13 @@ class _FP8FA4VarlenFwdBF16Bwd(torch.autograd.Function):
                     causal=causal,
                     window_size_left=window_size[0],
                     window_size_right=window_size[1],
+                    return_lse=True,
                 )
         out_scaled, lse = fwd_res[0], fwd_res[1]
-        out = out_scaled * _INV_SCALE
+        if out_scaled.dtype == q.dtype:
+            out = out_scaled.mul_(_INV_SCALE)
+        else:
+            out = (out_scaled * _INV_SCALE).to(q.dtype)
         ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k)
         ctx.max_seqlen_q = max_seqlen_q
         ctx.max_seqlen_k = max_seqlen_k
