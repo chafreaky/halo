@@ -144,11 +144,15 @@ class _SM120FP8LoRACallback(TrainerCallback):
         save_bf16_act = False
         if model_type == "qwen3":
             import halo.kernels.frozen_fp8_linear_sm120 as _fp8_mod  # noqa: PLC0415
+            import halo.kernels.nvfp4_bwd_sm120 as _nvfp4_mod  # noqa: PLC0415
+            from halo.kernels.fp8_flash_attn import install_fp8_fa4_forward  # noqa: PLC0415
 
-            # Exact per-row NVFP4 backward is immune to 8k-32k attention-sink outliers; cache FP8 W_t on SM90 fallback.
+            # Pre-transposed per-row FP8 backward beats NVFP4 quant overhead on B200/SM100 and SM90.
+            _nvfp4_mod.FUSE_SM120_NVFP4_BWD = False
             _fp8_mod.CACHE_FP8_TRANSPOSE = True
             save_bf16_act = tokens <= 8192
             _fp8_mod.SAVE_BF16_LORA_ACT = save_bf16_act
+            install_fp8_fa4_forward()
         if model_type == "muse_glimmer" and tokens > 32768:
             # For >32K tokens (e.g., 64K max-batch), skip extra 13.9 GiB NVFP4 backward weights to maximize headroom.
             import halo.kernels.nvfp4_bwd_sm120 as _nvfp4_mod  # noqa: PLC0415
