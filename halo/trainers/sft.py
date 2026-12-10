@@ -148,6 +148,7 @@ class _SM120FP8LoRACallback(TrainerCallback):
 
             # Use exact per-row FP8 backward on Qwen3 (avoids 4-bit NVFP4 attention-sink gradient underflow at 8k-32k).
             _nvfp4_mod.FUSE_SM120_NVFP4_BWD = False
+            _fp8_mod.CACHE_FP8_TRANSPOSE = True
             save_bf16_act = tokens <= 8192
             _fp8_mod.SAVE_BF16_LORA_ACT = save_bf16_act
         if model_type == "muse_glimmer" and tokens > 32768:

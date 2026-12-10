@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 FUSE_SM120_FP8_LORA = env_flag("HALO_SM120_FP8_LORA", True)
 SAVE_BF16_LORA_ACT = False
+CACHE_FP8_TRANSPOSE = False
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 
@@ -119,6 +120,9 @@ def _transpose_fp8_kernel(
 
 def transpose_fp8_contiguous(w_fp8: torch.Tensor) -> torch.Tensor:
     """Coalesced 64x64 tiled transpose [M, N] -> [N, M] for float8_e4m3fn (~6x faster than .t().contiguous())."""
+    cached = getattr(w_fp8, "_halo_w_t_rm", None)
+    if cached is not None:
+        return cached
     m, n = w_fp8.shape
     out = torch.empty((n, m), device=w_fp8.device, dtype=w_fp8.dtype)
     grid = (triton.cdiv(m, 64), triton.cdiv(n, 64))
@@ -397,6 +401,207 @@ def bitpack_dropout_fwd(x_2d: torch.Tensor, p: float) -> tuple[torch.Tensor, tor
         num_warps=4,
     )
     return out, mask
+
+
+@triton.jit
+def _bitpack_dropout_dual_fwd_kernel(
+    x_ptr,
+    out1_ptr,
+    mask1_ptr,
+    out2_ptr,
+    mask2_ptr,
+    seed_ptr,
+    n_elems,
+    p1,
+    inv_keep1,
+    off1,
+    p2,
+    inv_keep2,
+    off2,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
+    s_base = tl.load(seed_ptr)
+    s1 = s_base + off1
+    s2 = s_base + off2
+    pk1 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
+    pk2 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
+    for b in tl.static_range(8):
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
+        x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        oi = offs.to(tl.int32)
+        k1 = tl.rand(s1, oi) >= p1
+        k2 = tl.rand(s2, oi) >= p2
+        pk1 = pk1 | (k1.to(tl.uint8) << b)
+        pk2 = pk2 | (k2.to(tl.uint8) << b)
+        tl.store(out1_ptr + offs, tl.where(k1, x * inv_keep1, 0.0).to(tl.bfloat16), mask=valid)
+        tl.store(out2_ptr + offs, tl.where(k2, x * inv_keep2, 0.0).to(tl.bfloat16), mask=valid)
+    tl.store(mask1_ptr + pid * BLOCK_BYTES + tid, pk1)
+    tl.store(mask2_ptr + pid * BLOCK_BYTES + tid, pk2)
+
+
+def bitpack_dropout_dual_fwd(
+    x_2d: torch.Tensor, p1: float, p2: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    n_elems = x_2d.numel()
+    block_bytes = 256
+    n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+    out1 = torch.empty_like(x_2d)
+    out2 = torch.empty_like(x_2d)
+    m1 = torch.empty((n_tiles * block_bytes,), device=x_2d.device, dtype=torch.uint8)
+    m2 = torch.empty((n_tiles * block_bytes,), device=x_2d.device, dtype=torch.uint8)
+    seed_buf = _get_dropout_seed_buf(x_2d.device)
+    _bitpack_dropout_dual_fwd_kernel[(n_tiles,)](
+        x_2d, out1, m1, out2, m2, seed_buf, n_elems,
+        float(p1), float(1.0 / (1.0 - p1)), _next_dropout_seed_offset(),
+        float(p2), float(1.0 / (1.0 - p2)), _next_dropout_seed_offset(),
+        BLOCK_BYTES=block_bytes, num_warps=4,
+    )
+    return out1, m1, out2, m2
+
+
+@triton.jit
+def _bitpack_dropout_triple_fwd_kernel(
+    x_ptr,
+    out1_ptr,
+    mask1_ptr,
+    out2_ptr,
+    mask2_ptr,
+    out3_ptr,
+    mask3_ptr,
+    seed_ptr,
+    n_elems,
+    p1,
+    inv_keep1,
+    off1,
+    p2,
+    inv_keep2,
+    off2,
+    p3,
+    inv_keep3,
+    off3,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
+    s_base = tl.load(seed_ptr)
+    s1 = s_base + off1
+    s2 = s_base + off2
+    s3 = s_base + off3
+    pk1 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
+    pk2 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
+    pk3 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
+    for b in tl.static_range(8):
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
+        x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        oi = offs.to(tl.int32)
+        k1 = tl.rand(s1, oi) >= p1
+        k2 = tl.rand(s2, oi) >= p2
+        k3 = tl.rand(s3, oi) >= p3
+        pk1 = pk1 | (k1.to(tl.uint8) << b)
+        pk2 = pk2 | (k2.to(tl.uint8) << b)
+        pk3 = pk3 | (k3.to(tl.uint8) << b)
+        tl.store(out1_ptr + offs, tl.where(k1, x * inv_keep1, 0.0).to(tl.bfloat16), mask=valid)
+        tl.store(out2_ptr + offs, tl.where(k2, x * inv_keep2, 0.0).to(tl.bfloat16), mask=valid)
+        tl.store(out3_ptr + offs, tl.where(k3, x * inv_keep3, 0.0).to(tl.bfloat16), mask=valid)
+    tl.store(mask1_ptr + pid * BLOCK_BYTES + tid, pk1)
+    tl.store(mask2_ptr + pid * BLOCK_BYTES + tid, pk2)
+    tl.store(mask3_ptr + pid * BLOCK_BYTES + tid, pk3)
+
+
+def bitpack_dropout_triple_fwd(
+    x_2d: torch.Tensor, p1: float, p2: float, p3: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    n_elems = x_2d.numel()
+    block_bytes = 256
+    n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+    out1 = torch.empty_like(x_2d)
+    out2 = torch.empty_like(x_2d)
+    out3 = torch.empty_like(x_2d)
+    m1 = torch.empty((n_tiles * block_bytes,), device=x_2d.device, dtype=torch.uint8)
+    m2 = torch.empty((n_tiles * block_bytes,), device=x_2d.device, dtype=torch.uint8)
+    m3 = torch.empty((n_tiles * block_bytes,), device=x_2d.device, dtype=torch.uint8)
+    seed_buf = _get_dropout_seed_buf(x_2d.device)
+    _bitpack_dropout_triple_fwd_kernel[(n_tiles,)](
+        x_2d, out1, m1, out2, m2, out3, m3, seed_buf, n_elems,
+        float(p1), float(1.0 / (1.0 - p1)), _next_dropout_seed_offset(),
+        float(p2), float(1.0 / (1.0 - p2)), _next_dropout_seed_offset(),
+        float(p3), float(1.0 / (1.0 - p3)), _next_dropout_seed_offset(),
+        BLOCK_BYTES=block_bytes, num_warps=4,
+    )
+    return out1, m1, out2, m2, out3, m3
+
+
+@triton.jit
+def _add_bitpack_dropout_triple_bwd_kernel(
+    dx_ptr,
+    dl1_ptr,
+    mask1_ptr,
+    dl2_ptr,
+    mask2_ptr,
+    dl3_ptr,
+    mask3_ptr,
+    dx_scale_ptr,
+    n_elems,
+    inv_keep1,
+    inv_keep2,
+    inv_keep3,
+    HAS_DX_SCALE: tl.constexpr,
+    BLOCK_BYTES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = tl.arange(0, BLOCK_BYTES)
+    tile_base = pid * (BLOCK_BYTES * 8)
+    p1 = tl.load(mask1_ptr + pid * BLOCK_BYTES + tid)
+    p2 = tl.load(mask2_ptr + pid * BLOCK_BYTES + tid)
+    p3 = tl.load(mask3_ptr + pid * BLOCK_BYTES + tid)
+    dx_s = tl.load(dx_scale_ptr).to(tl.float32) if HAS_DX_SCALE else 1.0
+    for b in tl.static_range(8):
+        offs = tile_base + b * BLOCK_BYTES + tid
+        valid = offs < n_elems
+        dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32) * dx_s
+        k1 = ((p1 >> b) & 1) != 0
+        k2 = ((p2 >> b) & 1) != 0
+        k3 = ((p3 >> b) & 1) != 0
+        d1 = tl.load(dl1_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        d2 = tl.load(dl2_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        d3 = tl.load(dl3_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        out = dx + tl.where(k1, d1 * inv_keep1, 0.0) + tl.where(k2, d2 * inv_keep2, 0.0) + tl.where(k3, d3 * inv_keep3, 0.0)
+        tl.store(dx_ptr + offs, out.to(tl.bfloat16), mask=valid)
+
+
+def add_bitpack_dropout_triple_bwd_inplace(
+    dx_2d: torch.Tensor,
+    dl1_2d: torch.Tensor,
+    mask1: torch.Tensor,
+    p1: float,
+    dl2_2d: torch.Tensor,
+    mask2: torch.Tensor,
+    p2: float,
+    dl3_2d: torch.Tensor,
+    mask3: torch.Tensor,
+    p3: float,
+    dx_scale: torch.Tensor | None = None,
+) -> None:
+    n_elems = dx_2d.numel()
+    block_bytes = 256
+    n_tiles = triton.cdiv(n_elems, block_bytes * 8)
+    has_s = dx_scale is not None
+    s_arg = dx_scale if has_s else dx_2d
+    _add_bitpack_dropout_triple_bwd_kernel[(n_tiles,)](
+        dx_2d, dl1_2d, mask1, dl2_2d, mask2, dl3_2d, mask3, s_arg, n_elems,
+        float(1.0 / (1.0 - p1)), float(1.0 / (1.0 - p2)), float(1.0 / (1.0 - p3)),
+        HAS_DX_SCALE=has_s, BLOCK_BYTES=block_bytes, num_warps=4,
+    )
 
 
 @triton.jit
@@ -1212,6 +1417,8 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
             w._halo_single_fp8_scale_bwd = scale_bwd
             if nvfp4_bwd is not None:
                 w._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
+            elif CACHE_FP8_TRANSPOSE:
+                w._halo_w_t_rm = transpose_fp8_contiguous(w_fp8)
             _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
             quantized += 1
     if quantized:

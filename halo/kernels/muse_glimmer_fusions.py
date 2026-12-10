@@ -19,7 +19,10 @@ from halo.env import env_flag
 from halo.kernels.frozen_fp8_linear_sm120 import (
     add_bitpack_dropout_bwd_inplace,
     add_bitpack_dropout_dual_bwd_inplace,
+    add_bitpack_dropout_triple_bwd_inplace,
+    bitpack_dropout_dual_fwd,
     bitpack_dropout_fwd,
+    bitpack_dropout_triple_fwd,
     dequant_fp8_bitpack_masked_bf16,
     dequant_row_fp8_bf16,
     quant_row_fp8,
@@ -319,19 +322,14 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
         la_u_bf16 = la_u if la_u.dtype == torch.bfloat16 else la_u.to(torch.bfloat16)
         lb_u_bf16 = lb_u if lb_u.dtype == torch.bfloat16 else lb_u.to(torch.bfloat16)
 
-        if drop_g > 0.0:
-            xl_g, mask_g = bitpack_dropout_fwd(x_2d, drop_g)
+        if drop_g > 0.0 and drop_u > 0.0:
+            xl_g, mask_g, xl_u, mask_u = bitpack_dropout_dual_fwd(x_2d, drop_g, drop_u)
         else:
-            xl_g = x_2d
-            mask_g = torch.empty(0, device=x.device, dtype=torch.uint8)
+            empty_u8 = torch.empty(0, device=x.device, dtype=torch.uint8)
+            xl_g, mask_g = bitpack_dropout_fwd(x_2d, drop_g) if drop_g > 0.0 else (x_2d, empty_u8)
+            xl_u, mask_u = bitpack_dropout_fwd(x_2d, drop_u) if drop_u > 0.0 else (x_2d, empty_u8)
         h_g = F.linear(xl_g, la_g_bf16)
         torch.addmm(gu_2d[:, :i_dim], h_g, lb_g_bf16.t(), beta=1.0, alpha=scale_g, out=gu_2d[:, :i_dim])
-
-        if drop_u > 0.0:
-            xl_u, mask_u = bitpack_dropout_fwd(x_2d, drop_u)
-        else:
-            xl_u = x_2d
-            mask_u = torch.empty(0, device=x.device, dtype=torch.uint8)
         h_u = F.linear(xl_u, la_u_bf16)
         torch.addmm(gu_2d[:, i_dim:], h_u, lb_u_bf16.t(), beta=1.0, alpha=scale_u, out=gu_2d[:, i_dim:])
 
@@ -597,6 +595,11 @@ def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
             w_gu_fp8 = (w_cat.float() / scale_row[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
             if nvfp4_bwd is not None:
                 w_gu_fp8._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
+            else:
+                import halo.kernels.frozen_fp8_linear_sm120 as _fp8_mod  # noqa: PLC0415
+
+                if _fp8_mod.CACHE_FP8_TRANSPOSE:
+                    w_gu_fp8._halo_w_t_rm = transpose_fp8_contiguous(w_gu_fp8)
             scale_fwd = scale_row.view(1, 2 * i_dim).contiguous()
             scale_bwd = torch.ones((1, h_dim), device=wg.device, dtype=torch.float32)
             del w_cat
@@ -757,12 +760,15 @@ class _FusedQKV(torch.autograd.Function):
         la_v_bf16 = la_v if la_v.dtype == torch.bfloat16 else la_v.to(torch.bfloat16)
         lb_v_bf16 = lb_v if lb_v.dtype == torch.bfloat16 else lb_v.to(torch.bfloat16)
 
-        empty_u8 = torch.empty(0, device=x.device, dtype=torch.uint8)
-        xl_q, mask_q = bitpack_dropout_fwd(x_2d, drop_q) if drop_q > 0.0 else (x_2d, empty_u8)
+        if drop_q > 0.0 and drop_k > 0.0 and drop_v > 0.0:
+            xl_q, mask_q, xl_k, mask_k, xl_v, mask_v = bitpack_dropout_triple_fwd(x_2d, drop_q, drop_k, drop_v)
+        else:
+            empty_u8 = torch.empty(0, device=x.device, dtype=torch.uint8)
+            xl_q, mask_q = bitpack_dropout_fwd(x_2d, drop_q) if drop_q > 0.0 else (x_2d, empty_u8)
+            xl_k, mask_k = bitpack_dropout_fwd(x_2d, drop_k) if drop_k > 0.0 else (x_2d, empty_u8)
+            xl_v, mask_v = bitpack_dropout_fwd(x_2d, drop_v) if drop_v > 0.0 else (x_2d, empty_u8)
         h_q = F.linear(xl_q, la_q_bf16)
         torch.addmm(qkv_2d[:, :q_dim], h_q, lb_q_bf16.t(), beta=1.0, alpha=scale_q, out=qkv_2d[:, :q_dim])
-
-        xl_k, mask_k = bitpack_dropout_fwd(x_2d, drop_k) if drop_k > 0.0 else (x_2d, empty_u8)
         h_k = F.linear(xl_k, la_k_bf16)
         torch.addmm(
             qkv_2d[:, q_dim : q_dim + k_dim],
@@ -772,8 +778,6 @@ class _FusedQKV(torch.autograd.Function):
             alpha=scale_k,
             out=qkv_2d[:, q_dim : q_dim + k_dim],
         )
-
-        xl_v, mask_v = bitpack_dropout_fwd(x_2d, drop_v) if drop_v > 0.0 else (x_2d, empty_u8)
         h_v = F.linear(xl_v, la_v_bf16)
         torch.addmm(
             qkv_2d[:, q_dim + k_dim :],
@@ -887,40 +891,48 @@ class _FusedQKV(torch.autograd.Function):
 
                 w_bwd_q, s_bwd, w_inv_boost, amax_cache = nvfp4_bwd
                 dx_2d, dx_scale = nvfp4_bwd_dx(dqkv_2d, w_bwd_q, s_bwd, w_inv_boost, amax_cache=amax_cache)
-                if drop_q > 0.0 and drop_k > 0.0:
-                    add_bitpack_dropout_dual_bwd_inplace(
-                        dx_2d, torch.mm(dh_q, la_q_bf16), mask_q, drop_q,
-                        torch.mm(dh_k, la_k_bf16), mask_k, drop_k, dx_scale=dx_scale,
+                if drop_q > 0.0 and drop_k > 0.0 and drop_v > 0.0:
+                    add_bitpack_dropout_triple_bwd_inplace(
+                        dx_2d,
+                        torch.mm(dh_q, la_q_bf16), mask_q, drop_q,
+                        torch.mm(dh_k, la_k_bf16), mask_k, drop_k,
+                        torch.mm(dh_v, la_v_bf16), mask_v, drop_v,
+                        dx_scale=dx_scale,
                     )
                 else:
                     dx_2d.mul_(dx_scale.to(torch.bfloat16))
-                    if drop_q > 0.0:
-                        add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_q, la_q_bf16), mask_q, drop_q)
-                    else:
-                        torch.addmm(dx_2d, dh_q, la_q_bf16, beta=1.0, alpha=1.0, out=dx_2d)
-                    if drop_k > 0.0:
-                        add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_k, la_k_bf16), mask_k, drop_k)
-                    else:
-                        torch.addmm(dx_2d, dh_k, la_k_bf16, beta=1.0, alpha=1.0, out=dx_2d)
-                if drop_v > 0.0:
-                    add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_v, la_v_bf16), mask_v, drop_v)
-                else:
-                    torch.addmm(dx_2d, dh_v, la_v_bf16, beta=1.0, alpha=1.0, out=dx_2d)
+                    for dh_i, la_i, mask_i, drop_i in (
+                        (dh_q, la_q_bf16, mask_q, drop_q),
+                        (dh_k, la_k_bf16, mask_k, drop_k),
+                        (dh_v, la_v_bf16, mask_v, drop_v),
+                    ):
+                        if drop_i > 0.0:
+                            add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_i, la_i), mask_i, drop_i)
+                        else:
+                            torch.addmm(dx_2d, dh_i, la_i, beta=1.0, alpha=1.0, out=dx_2d)
             else:
                 dqkv_fp8, dqkv_s = quant_row_fp8_scaled(dqkv_2d, scale_fwd.squeeze(0))
                 w_t_rm = transpose_fp8_contiguous(w_qkv_fp8)
                 dx_2d = torch._scaled_mm(
                     dqkv_fp8, w_t_rm.t(), scale_a=dqkv_s.unsqueeze(1), scale_b=scale_bwd, out_dtype=torch.bfloat16
                 )
-                for dh_i, la_i, mask_i, drop_i in (
-                    (dh_q, la_q_bf16, mask_q, drop_q),
-                    (dh_k, la_k_bf16, mask_k, drop_k),
-                    (dh_v, la_v_bf16, mask_v, drop_v),
-                ):
-                    if drop_i > 0.0:
-                        add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_i, la_i), mask_i, drop_i)
-                    else:
-                        torch.addmm(dx_2d, dh_i, la_i, beta=1.0, alpha=1.0, out=dx_2d)
+                if drop_q > 0.0 and drop_k > 0.0 and drop_v > 0.0:
+                    add_bitpack_dropout_triple_bwd_inplace(
+                        dx_2d,
+                        torch.mm(dh_q, la_q_bf16), mask_q, drop_q,
+                        torch.mm(dh_k, la_k_bf16), mask_k, drop_k,
+                        torch.mm(dh_v, la_v_bf16), mask_v, drop_v,
+                    )
+                else:
+                    for dh_i, la_i, mask_i, drop_i in (
+                        (dh_q, la_q_bf16, mask_q, drop_q),
+                        (dh_k, la_k_bf16, mask_k, drop_k),
+                        (dh_v, la_v_bf16, mask_v, drop_v),
+                    ):
+                        if drop_i > 0.0:
+                            add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_i, la_i), mask_i, drop_i)
+                        else:
+                            torch.addmm(dx_2d, dh_i, la_i, beta=1.0, alpha=1.0, out=dx_2d)
             dx = dx_2d.reshape(*orig_shape)
 
         return (
@@ -968,6 +980,11 @@ def fuse_qwen3_qkv_fp8(model: nn.Module) -> int:
             w_qkv_fp8 = (w_cat.float() / scale_row[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
             if nvfp4_bwd is not None:
                 w_qkv_fp8._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
+            else:
+                import halo.kernels.frozen_fp8_linear_sm120 as _fp8_mod  # noqa: PLC0415
+
+                if _fp8_mod.CACHE_FP8_TRANSPOSE:
+                    w_qkv_fp8._halo_w_t_rm = transpose_fp8_contiguous(w_qkv_fp8)
             scale_fwd = scale_row.view(1, q_dim + k_dim + v_dim).contiguous()
             scale_bwd = torch.ones((1, h_dim), device=wq.device, dtype=torch.float32)
             del w_cat
