@@ -517,7 +517,7 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
                     if ctx.drop_g > 0.0:
                         add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_g, la_g_bf16), mask_g, ctx.drop_g, dx_scale=dx_scale)
                     else:
-                        dx_2d.mul_(dx_scale.to(torch.bfloat16))
+                        dx_2d.mul_(dx_scale.unsqueeze(1).to(torch.bfloat16))
                         torch.addmm(dx_2d, dh_g, la_g_bf16, beta=1.0, alpha=1.0, out=dx_2d)
                     if ctx.drop_u > 0.0:
                         add_bitpack_dropout_bwd_inplace(dx_2d, torch.mm(dh_u, la_u_bf16), mask_u, ctx.drop_u)
@@ -900,7 +900,7 @@ class _FusedQKV(torch.autograd.Function):
                         dx_scale=dx_scale,
                     )
                 else:
-                    dx_2d.mul_(dx_scale.to(torch.bfloat16))
+                    dx_2d.mul_(dx_scale.unsqueeze(1).to(torch.bfloat16))
                     for dh_i, la_i, mask_i, drop_i in (
                         (dh_q, la_q_bf16, mask_q, drop_q),
                         (dh_k, la_k_bf16, mask_k, drop_k),

@@ -144,10 +144,8 @@ class _SM120FP8LoRACallback(TrainerCallback):
         save_bf16_act = False
         if model_type == "qwen3":
             import halo.kernels.frozen_fp8_linear_sm120 as _fp8_mod  # noqa: PLC0415
-            import halo.kernels.nvfp4_bwd_sm120 as _nvfp4_mod  # noqa: PLC0415
 
-            # Use exact per-row FP8 backward on Qwen3 (avoids 4-bit NVFP4 attention-sink gradient underflow at 8k-32k).
-            _nvfp4_mod.FUSE_SM120_NVFP4_BWD = False
+            # Exact per-row NVFP4 backward is immune to 8k-32k attention-sink outliers; cache FP8 W_t on SM90 fallback.
             _fp8_mod.CACHE_FP8_TRANSPOSE = True
             save_bf16_act = tokens <= 8192
             _fp8_mod.SAVE_BF16_LORA_ACT = save_bf16_act

@@ -290,7 +290,7 @@ class _FrozenSingleFP8Linear(torch.autograd.Function):
 
             w_bwd_q, s_bwd, w_inv_boost, amax_cache = nvfp4_bwd
             dx_2d, dx_scale = nvfp4_bwd_dx(dy_2d, w_bwd_q, s_bwd, w_inv_boost, amax_cache=amax_cache)
-            dx_2d.mul_(dx_scale.to(torch.bfloat16))
+            dx_2d.mul_(dx_scale.unsqueeze(1).to(torch.bfloat16))
         else:
             dy_fp8, dy_s = quant_row_fp8_scaled(dy_2d, scale_fwd.squeeze(0))
             w_t_rm = transpose_fp8_contiguous(w_fp8)
@@ -361,6 +361,7 @@ def _add_bitpack_dropout_bwd_kernel(
     dx_scale_ptr,
     n_elems,
     inv_keep,
+    COLS: tl.constexpr,
     HAS_DX_SCALE: tl.constexpr,
     BLOCK_BYTES: tl.constexpr,
 ):
@@ -368,11 +369,11 @@ def _add_bitpack_dropout_bwd_kernel(
     tid = tl.arange(0, BLOCK_BYTES)
     tile_base = pid * (BLOCK_BYTES * 8)
     packed = tl.load(mask_ptr + pid * BLOCK_BYTES + tid)
-    dx_s = tl.load(dx_scale_ptr).to(tl.float32) if HAS_DX_SCALE else 1.0
     for b in tl.static_range(8):
         offs = tile_base + b * BLOCK_BYTES + tid
         valid = offs < n_elems
         keep = ((packed >> b) & 1) != 0
+        dx_s = tl.load(dx_scale_ptr + (offs // COLS), mask=valid, other=1.0).to(tl.float32) if HAS_DX_SCALE else 1.0
         dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32) * dx_s
         dl = tl.load(dx_lora_ptr + offs, mask=valid, other=0.0).to(tl.float32)
         out = tl.where(keep, dx + dl * inv_keep, dx).to(tl.bfloat16)
@@ -555,6 +556,7 @@ def _add_bitpack_dropout_triple_bwd_kernel(
     inv_keep1,
     inv_keep2,
     inv_keep3,
+    COLS: tl.constexpr,
     HAS_DX_SCALE: tl.constexpr,
     BLOCK_BYTES: tl.constexpr,
 ):
@@ -564,10 +566,10 @@ def _add_bitpack_dropout_triple_bwd_kernel(
     p1 = tl.load(mask1_ptr + pid * BLOCK_BYTES + tid)
     p2 = tl.load(mask2_ptr + pid * BLOCK_BYTES + tid)
     p3 = tl.load(mask3_ptr + pid * BLOCK_BYTES + tid)
-    dx_s = tl.load(dx_scale_ptr).to(tl.float32) if HAS_DX_SCALE else 1.0
     for b in tl.static_range(8):
         offs = tile_base + b * BLOCK_BYTES + tid
         valid = offs < n_elems
+        dx_s = tl.load(dx_scale_ptr + (offs // COLS), mask=valid, other=1.0).to(tl.float32) if HAS_DX_SCALE else 1.0
         dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32) * dx_s
         k1 = ((p1 >> b) & 1) != 0
         k2 = ((p2 >> b) & 1) != 0
@@ -600,7 +602,7 @@ def add_bitpack_dropout_triple_bwd_inplace(
     _add_bitpack_dropout_triple_bwd_kernel[(n_tiles,)](
         dx_2d, dl1_2d, mask1, dl2_2d, mask2, dl3_2d, mask3, s_arg, n_elems,
         float(1.0 / (1.0 - p1)), float(1.0 / (1.0 - p2)), float(1.0 / (1.0 - p3)),
-        HAS_DX_SCALE=has_s, BLOCK_BYTES=block_bytes, num_warps=4,
+        COLS=dx_2d.shape[1], HAS_DX_SCALE=has_s, BLOCK_BYTES=block_bytes, num_warps=4,
     )
 
 
@@ -615,6 +617,7 @@ def _add_bitpack_dropout_dual_bwd_kernel(
     n_elems,
     inv_keep1,
     inv_keep2,
+    COLS: tl.constexpr,
     HAS_DX_SCALE: tl.constexpr,
     BLOCK_BYTES: tl.constexpr,
 ):
@@ -623,10 +626,10 @@ def _add_bitpack_dropout_dual_bwd_kernel(
     tile_base = pid * (BLOCK_BYTES * 8)
     p1 = tl.load(mask1_ptr + pid * BLOCK_BYTES + tid)
     p2 = tl.load(mask2_ptr + pid * BLOCK_BYTES + tid)
-    dx_s = tl.load(dx_scale_ptr).to(tl.float32) if HAS_DX_SCALE else 1.0
     for b in tl.static_range(8):
         offs = tile_base + b * BLOCK_BYTES + tid
         valid = offs < n_elems
+        dx_s = tl.load(dx_scale_ptr + (offs // COLS), mask=valid, other=1.0).to(tl.float32) if HAS_DX_SCALE else 1.0
         dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32) * dx_s
         k1 = ((p1 >> b) & 1) != 0
         k2 = ((p2 >> b) & 1) != 0
@@ -661,6 +664,7 @@ def add_bitpack_dropout_dual_bwd_inplace(
         n_elems,
         float(1.0 / (1.0 - p1)),
         float(1.0 / (1.0 - p2)),
+        COLS=dx_2d.shape[1],
         HAS_DX_SCALE=has_s,
         BLOCK_BYTES=block_bytes,
         num_warps=4,
@@ -686,6 +690,7 @@ def add_bitpack_dropout_bwd_inplace(
         s_arg,
         n_elems,
         float(1.0 / (1.0 - p)),
+        COLS=dx_2d.shape[1],
         HAS_DX_SCALE=has_s,
         BLOCK_BYTES=block_bytes,
         num_warps=4,
@@ -885,7 +890,7 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
                     dx_lora_2d = torch.mm(dh_2d, lora_a_bf16)
                     add_bitpack_dropout_bwd_inplace(dx_2d, dx_lora_2d, drop_mask, ctx.drop_p, dx_scale=dx_scale)
                 else:
-                    dx_2d.mul_(dx_scale.to(torch.bfloat16))
+                    dx_2d.mul_(dx_scale.unsqueeze(1).to(torch.bfloat16))
                     torch.addmm(dx_2d, dh_2d, lora_a_bf16, beta=1.0, alpha=1.0, out=dx_2d)
             else:
                 dy_fp8, dy_s = quant_row_fp8_scaled(dy_2d, scale_fwd.squeeze(0))
