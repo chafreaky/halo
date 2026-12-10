@@ -194,7 +194,7 @@ def pack_weight_bwd_nvfp4(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     g_amax = max(float(w_t.abs().amax().item()), 1e-12)
     w_inv_boost = g_amax / _TARGET_MAX
     q = torch.empty((m_pad, kn // 2), device=w_t.device, dtype=torch.uint8)
-    s = torch.empty((m_pad, kn // 16), device=w_t.device, dtype=torch.float8e4m3fn)
+    s = torch.empty((m_pad, kn // 16), device=w_t.device, dtype=torch.float8_e4m3fn)
     rows_per_cta = 8
     _quant_nvfp4_swizzled_tensor_kernel[(m_pad // rows_per_cta, kn // 64)](
         w_t, q, s, w_inv_boost, w_t.stride(0), m, K=kn, ROWS_PER_CTA=rows_per_cta, num_warps=2
