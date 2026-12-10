@@ -70,7 +70,7 @@ class _FP8FA4VarlenFwdBF16Bwd(torch.autograd.Function):
 
         with torch.no_grad():
             if varlen:
-                out_scaled, lse = fac_i._flash_attn_fwd(
+                fwd_res = fac_i._flash_attn_fwd(
                     q_fp8,
                     k_fp8,
                     v_fp8,
@@ -84,7 +84,7 @@ class _FP8FA4VarlenFwdBF16Bwd(torch.autograd.Function):
                     window_size_right=window_size[1],
                 )
             else:
-                out_scaled, lse = fac_i._flash_attn_fwd(
+                fwd_res = fac_i._flash_attn_fwd(
                     q_fp8,
                     k_fp8,
                     v_fp8,
@@ -93,6 +93,7 @@ class _FP8FA4VarlenFwdBF16Bwd(torch.autograd.Function):
                     window_size_left=window_size[0],
                     window_size_right=window_size[1],
                 )
+        out_scaled, lse = fwd_res[0], fwd_res[1]
         out = out_scaled * _INV_SCALE
         ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k)
         ctx.max_seqlen_q = max_seqlen_q
@@ -110,7 +111,7 @@ class _FP8FA4VarlenFwdBF16Bwd(torch.autograd.Function):
         q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k = ctx.saved_tensors
         if dout.stride(-1) != 1:
             dout = dout.contiguous()
-        dq, dk, dv = fac_i._flash_attn_bwd(
+        bwd_res = fac_i._flash_attn_bwd(
             q,
             k,
             v,
@@ -126,6 +127,7 @@ class _FP8FA4VarlenFwdBF16Bwd(torch.autograd.Function):
             max_seqlen_q=ctx.max_seqlen_q if ctx.varlen else None,
             max_seqlen_k=ctx.max_seqlen_k if ctx.varlen else None,
         )
+        dq, dk, dv = bwd_res[0], bwd_res[1], bwd_res[2]
         return dq, dk, dv, None, None, None, None, None, None, None, None
 
 
