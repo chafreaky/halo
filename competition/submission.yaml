@@ -107,10 +107,10 @@ partner:
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on: []
-writeup: ""
+writeup: "https://huggingface.co/spaces/cfkydev/halo-opt-meta-writeup"
 artifacts: []
 agents:
   - {name: "Antigravity", model: "Gemini"}
