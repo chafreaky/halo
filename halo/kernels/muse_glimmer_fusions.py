@@ -617,6 +617,221 @@ def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return _FusedSwiGLU.apply(gate, up)
 
 
+@triton.jit
+def _rope_qk_kernel(
+    q_ptr,
+    k_ptr,
+    cos_ptr,
+    sin_ptr,
+    yq_ptr,
+    yk_ptr,
+    stride_qb,
+    stride_qh,
+    stride_qs,
+    stride_kb,
+    stride_kh,
+    stride_ks,
+    stride_cb,
+    stride_cs,
+    stride_yqb,
+    stride_yqh,
+    stride_yqs,
+    stride_ykb,
+    stride_ykh,
+    stride_yks,
+    S,
+    Hq: tl.constexpr,
+    Hk: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    IS_BWD: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid // S
+    s = pid % S
+    d_offs = tl.arange(0, BLOCK_HALF)
+    d_mask = d_offs < HALF
+    cs_base = b * stride_cb + s * stride_cs
+    c1 = tl.load(cos_ptr + cs_base + d_offs, mask=d_mask, other=1.0).to(tl.float32)
+    c2 = tl.load(cos_ptr + cs_base + HALF + d_offs, mask=d_mask, other=1.0).to(tl.float32)
+    s1 = tl.load(sin_ptr + cs_base + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    s2 = tl.load(sin_ptr + cs_base + HALF + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+
+    h_range = tl.arange(0, BLOCK_H)
+    for h0 in range(0, Hq, BLOCK_H):
+        h_offs = h0 + h_range
+        m2d = (h_offs[:, None] < Hq) & d_mask[None, :]
+        q_base = q_ptr + b * stride_qb + s * stride_qs + h_offs[:, None] * stride_qh
+        x1 = tl.load(q_base + d_offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        x2 = tl.load(q_base + HALF + d_offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        if IS_BWD:
+            y1 = x1 * c1[None, :] + x2 * s2[None, :]
+            y2 = x2 * c2[None, :] - x1 * s1[None, :]
+        else:
+            y1 = x1 * c1[None, :] - x2 * s1[None, :]
+            y2 = x2 * c2[None, :] + x1 * s2[None, :]
+        yq_base = yq_ptr + b * stride_yqb + s * stride_yqs + h_offs[:, None] * stride_yqh
+        tl.store(yq_base + d_offs[None, :], y1.to(tl.bfloat16), mask=m2d)
+        tl.store(yq_base + HALF + d_offs[None, :], y2.to(tl.bfloat16), mask=m2d)
+
+    for h0 in range(0, Hk, BLOCK_H):
+        h_offs = h0 + h_range
+        m2d = (h_offs[:, None] < Hk) & d_mask[None, :]
+        k_base = k_ptr + b * stride_kb + s * stride_ks + h_offs[:, None] * stride_kh
+        x1 = tl.load(k_base + d_offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        x2 = tl.load(k_base + HALF + d_offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        if IS_BWD:
+            y1 = x1 * c1[None, :] + x2 * s2[None, :]
+            y2 = x2 * c2[None, :] - x1 * s1[None, :]
+        else:
+            y1 = x1 * c1[None, :] - x2 * s1[None, :]
+            y2 = x2 * c2[None, :] + x1 * s2[None, :]
+        yk_base = yk_ptr + b * stride_ykb + s * stride_yks + h_offs[:, None] * stride_ykh
+        tl.store(yk_base + d_offs[None, :], y1.to(tl.bfloat16), mask=m2d)
+        tl.store(yk_base + HALF + d_offs[None, :], y2.to(tl.bfloat16), mask=m2d)
+
+
+class _FusedRoPEQK(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int):
+        if unsqueeze_dim == 1:
+            b, hq, s, d = q.shape
+            hk = k.shape[1]
+            sq_b, sq_h, sq_s = q.stride(0), q.stride(1), q.stride(2)
+            sk_b, sk_h, sk_s = k.stride(0), k.stride(1), k.stride(2)
+            # Allocate in [B, S, H, D] layout transposed to [B, H, S, D] so FA4 transpose(1,2) is zero-copy contiguous!
+            yq = torch.empty((b, s, hq, d), device=q.device, dtype=torch.bfloat16).transpose(1, 2)
+            yk = torch.empty((b, s, hk, d), device=k.device, dtype=torch.bfloat16).transpose(1, 2)
+            syq_b, syq_h, syq_s = yq.stride(0), yq.stride(1), yq.stride(2)
+            syk_b, syk_h, syk_s = yk.stride(0), yk.stride(1), yk.stride(2)
+        else:
+            b, s, hq, d = q.shape
+            hk = k.shape[2]
+            sq_b, sq_s, sq_h = q.stride(0), q.stride(1), q.stride(2)
+            sk_b, sk_s, sk_h = k.stride(0), k.stride(1), k.stride(2)
+            yq = torch.empty(q.shape, device=q.device, dtype=torch.bfloat16)
+            yk = torch.empty(k.shape, device=k.device, dtype=torch.bfloat16)
+            syq_b, syq_s, syq_h = yq.stride(0), yq.stride(1), yq.stride(2)
+            syk_b, syk_s, syk_h = yk.stride(0), yk.stride(1), yk.stride(2)
+        sc_b = 0 if cos.shape[0] == 1 else cos.stride(0)
+        sc_s = cos.stride(1)
+        half = d // 2
+        block_half = triton.next_power_of_2(half)
+        _rope_qk_kernel[(b * s,)](
+            q, k, cos, sin, yq, yk,
+            sq_b, sq_h, sq_s,
+            sk_b, sk_h, sk_s,
+            sc_b, sc_s,
+            syq_b, syq_h, syq_s,
+            syk_b, syk_h, syk_s,
+            s,
+            Hq=hq,
+            Hk=hk,
+            HALF=half,
+            BLOCK_H=8,
+            BLOCK_HALF=block_half,
+            IS_BWD=False,
+            num_warps=4,
+        )
+        ctx.save_for_backward(cos, sin)
+        ctx.unsqueeze_dim = unsqueeze_dim
+        return yq, yk
+
+    @staticmethod
+    def backward(ctx, dq: torch.Tensor, dk: torch.Tensor):
+        cos, sin = ctx.saved_tensors
+        unsqueeze_dim = ctx.unsqueeze_dim
+        if dq.stride(-1) != 1:
+            dq = dq.contiguous()
+        if dk.stride(-1) != 1:
+            dk = dk.contiguous()
+        if unsqueeze_dim == 1:
+            b, hq, s, d = dq.shape
+            hk = dk.shape[1]
+            sq_b, sq_h, sq_s = dq.stride(0), dq.stride(1), dq.stride(2)
+            sk_b, sk_h, sk_s = dk.stride(0), dk.stride(1), dk.stride(2)
+            gxq = torch.empty((b, s, hq, d), device=dq.device, dtype=torch.bfloat16).transpose(1, 2)
+            gxk = torch.empty((b, s, hk, d), device=dk.device, dtype=torch.bfloat16).transpose(1, 2)
+            syq_b, syq_h, syq_s = gxq.stride(0), gxq.stride(1), gxq.stride(2)
+            syk_b, syk_h, syk_s = gxk.stride(0), gxk.stride(1), gxk.stride(2)
+        else:
+            b, s, hq, d = dq.shape
+            hk = dk.shape[2]
+            sq_b, sq_s, sq_h = dq.stride(0), dq.stride(1), dq.stride(2)
+            sk_b, sk_s, sk_h = dk.stride(0), dk.stride(1), dk.stride(2)
+            gxq = torch.empty(dq.shape, device=dq.device, dtype=torch.bfloat16)
+            gxk = torch.empty(dk.shape, device=dk.device, dtype=torch.bfloat16)
+            syq_b, syq_s, syq_h = gxq.stride(0), gxq.stride(1), gxq.stride(2)
+            syk_b, syk_s, syk_h = gxk.stride(0), gxk.stride(1), gxk.stride(2)
+        sc_b = 0 if cos.shape[0] == 1 else cos.stride(0)
+        sc_s = cos.stride(1)
+        half = d // 2
+        block_half = triton.next_power_of_2(half)
+        _rope_qk_kernel[(b * s,)](
+            dq, dk, cos, sin, gxq, gxk,
+            sq_b, sq_h, sq_s,
+            sk_b, sk_h, sk_s,
+            sc_b, sc_s,
+            syq_b, syq_h, syq_s,
+            syk_b, syk_h, syk_s,
+            s,
+            Hq=hq,
+            Hk=hk,
+            HALF=half,
+            BLOCK_H=8,
+            BLOCK_HALF=block_half,
+            IS_BWD=True,
+            num_warps=4,
+        )
+        return gxq, gxk, None, None, None
+
+
+_ROPE_PATCHED_MODS: set[str] = set()
+
+
+def _patch_qwen3_rope() -> None:
+    mod_name = "transformers.models.qwen3.modeling_qwen3"
+    if mod_name in _ROPE_PATCHED_MODS:
+        return
+    try:
+        import importlib  # noqa: PLC0415
+
+        mod = importlib.import_module(mod_name)
+    except Exception:
+        return
+    orig_fn = getattr(mod, "apply_rotary_pos_emb", None)
+    if orig_fn is None:
+        return
+
+    def _fused_apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, _orig=orig_fn):
+        if (
+            q.is_cuda
+            and k.is_cuda
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and cos.ndim == 3
+            and sin.ndim == 3
+            and q.ndim == 4
+            and k.ndim == 4
+            and unsqueeze_dim in (1, 2)
+            and q.stride(-1) == 1
+            and k.stride(-1) == 1
+            and cos.stride(-1) == 1
+            and sin.stride(-1) == 1
+            and q.shape[-1] % 2 == 0
+            and q.shape[-1] <= 256
+            and not cos.requires_grad
+            and not sin.requires_grad
+            and not torch.compiler.is_compiling()
+        ):
+            return _FusedRoPEQK.apply(q, k, cos, sin, unsqueeze_dim)
+        return _orig(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
+
+    mod.apply_rotary_pos_emb = _fused_apply_rotary_pos_emb
+    _ROPE_PATCHED_MODS.add(mod_name)
+
+
 def patch_muse_glimmer_fusions(model: nn.Module) -> int:
     """Patch Muse-Glimmer RMSNorm and MLP SwiGLU modules with fused Triton kernels."""
     if not FUSE_MUSE_GLIMMER or not torch.cuda.is_available():
@@ -643,7 +858,7 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
             cls.forward = _centered_rmsnorm_fwd
             _PATCHED_CLASSES.add(cls)
             patched_types += 1
-        elif name == "MuseGlimmerRMSNorm":
+        elif name in ("MuseGlimmerRMSNorm", "Qwen3RMSNorm"):
             orig_fwd = cls.forward
 
             def _rmsnorm_fwd(self, hidden_states: torch.Tensor, _orig=orig_fwd):
@@ -654,12 +869,15 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
                     and not torch.compiler.is_compiling()
                 ):
                     w = self.weight if getattr(self, "with_scale", True) else None
-                    return _FusedRMSNorm.apply(hidden_states, w, float(self.eps), False)
+                    eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6)))
+                    return _FusedRMSNorm.apply(hidden_states, w, eps, False)
                 return _orig(self, hidden_states)
 
             cls.forward = _rmsnorm_fwd
             _PATCHED_CLASSES.add(cls)
             patched_types += 1
+            if name == "Qwen3RMSNorm":
+                _patch_qwen3_rope()
         elif name in ("MuseGlimmerTextMLP", "Qwen3MLP", "LigerSwiGLUMLP"):
             orig_fwd = cls.forward
 

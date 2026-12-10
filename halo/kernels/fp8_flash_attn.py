@@ -20,7 +20,7 @@ from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapp
 
 logger = logging.getLogger(__name__)
 
-FUSE_FP8_FA4_FWD = env_flag("HALO_FP8_FA4_FWD", True)
+FUSE_FP8_FA4_FWD = env_flag("HALO_FP8_FA4_FWD", False)
 _SCALE = 4.0
 _INV_SCALE = 0.25
 _INV_SCALE_SQ = 0.0625

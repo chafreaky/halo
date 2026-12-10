@@ -300,6 +300,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     else:
                         logit_scale = 1.0
                         softcap = None
+                    head_chunk = 2048 if torch.cuda.get_device_properties(hidden.device).total_memory >= 120 * (1024**3) else 1024
                     ce_res = chunked_frozen_head_ce_fp8(
                         hidden,
                         lm_head.weight,
@@ -307,7 +308,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                         logit_scale=logit_scale,
                         softcap=softcap,
                         loss_denominator=denom,
-                        chunk_size=1024,
+                        chunk_size=head_chunk,
                     )
                 else:
                     ce_res = chunked_frozen_head_ce_bf16(
