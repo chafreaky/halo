@@ -469,7 +469,7 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
     if not FUSE_FP8_EXPERTS or not torch.cuda.is_available():
         return 0
     cap = torch.cuda.get_device_capability()
-    has_fp4 = cap == (12, 0)
+    has_fp4 = cap[0] in (10, 12)
     use_mxfp4_bwd = has_fp4 and env_flag("HALO_INKLING_MXFP4_BWD", True)
     use_nvfp4_fwd = has_fp4 and env_flag("HALO_INKLING_NVFP4_FWD", True)
     use_mxfp4_gu_fwd = has_fp4 and env_flag("HALO_INKLING_MXFP4_GU_FWD", False)
