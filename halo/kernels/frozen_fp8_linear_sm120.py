@@ -1398,18 +1398,7 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         if w.data_ptr() in embed_ptrs:
-            # Tied lm_head (e.g. Qwen3-4B): keep BF16 weight intact for embed_tokens, and build an out-of-place
-            # per-row FP8 shadow for 2x faster chunked_frozen_head_ce_fp8 forward + backward.
-            if out_f > 65536 and w.data_ptr() not in _FP8_SINGLE_META:
-                with torch.no_grad():
-                    scale_row = (w.data.abs().amax(dim=1).float() / _FP8_MAX).clamp_min(1e-12)
-                    w_fp8 = (w.data.float() / scale_row[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
-                    scale_fwd = scale_row.view(1, out_f).contiguous()
-                    scale_bwd = torch.ones((1, in_f), device=w.device, dtype=torch.float32)
-                    w_fp8._halo_head_per_row = True
-                    if CACHE_FP8_TRANSPOSE:
-                        w_fp8._halo_w_t_rm = transpose_fp8_contiguous(w_fp8)
-                    _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
+            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens and exact chunked_frozen_head_ce_bf16.
             continue
         with torch.no_grad():
             nvfp4_bwd = None
