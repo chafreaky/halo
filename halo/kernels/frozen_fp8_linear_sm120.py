@@ -198,13 +198,12 @@ def quant_row_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     m, k = x_2d.shape
     q = torch.empty((m, k), device=x_2d.device, dtype=_FP8_DTYPE)
     s = torch.empty((m,), device=x_2d.device, dtype=torch.float32)
-    if k <= 8192:
+    if k <= 4096:
         block_k = triton.next_power_of_2(k)
         num_warps = 2 if block_k <= 512 else (4 if block_k <= 2048 else 8)
         _quant_row_fp8_1pass_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=num_warps)
     else:
-        block_k = 8192
-        _quant_row_fp8_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=8)
+        _quant_row_fp8_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=2048, num_warps=8)
     return q, s
 
 
@@ -215,16 +214,15 @@ def quant_row_fp8_scaled(x_2d: torch.Tensor, col_scale: torch.Tensor) -> tuple[t
     m, k = x_2d.shape
     q = torch.empty((m, k), device=x_2d.device, dtype=_FP8_DTYPE)
     s = torch.empty((m,), device=x_2d.device, dtype=torch.float32)
-    if k <= 8192:
+    if k <= 4096:
         block_k = triton.next_power_of_2(k)
         num_warps = 2 if block_k <= 512 else (4 if block_k <= 2048 else 8)
         _quant_row_fp8_scaled_1pass_kernel[(m,)](
             x_2d, col_scale, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=num_warps
         )
     else:
-        block_k = 8192
         _quant_row_fp8_scaled_kernel[(m,)](
-            x_2d, col_scale, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=8
+            x_2d, col_scale, q, s, x_2d.stride(0), K=k, BLOCK_K=2048, num_warps=8
         )
     return q, s
 
@@ -341,15 +339,34 @@ def _bitpack_dropout_fwd_kernel(
     tid = tl.arange(0, BLOCK_BYTES)
     tile_base = pid * (BLOCK_BYTES * 8)
     seed = tl.load(seed_ptr) + seed_offset
+    rng_base = (pid * (BLOCK_BYTES * 2) + tid).to(tl.int32)
     packed = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
-    for b in tl.static_range(8):
-        offs = tile_base + b * BLOCK_BYTES + tid
-        valid = offs < n_elems
-        x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-        keep = tl.rand(seed, offs.to(tl.int32)) >= p
-        packed = packed | (keep.to(tl.uint8) << b)
-        y = tl.where(keep, x * inv_keep, 0.0).to(tl.bfloat16)
-        tl.store(out_ptr + offs, y, mask=valid)
+    for half in tl.static_range(2):
+        r0, r1, r2, r3 = tl.rand4x(seed, rng_base + half * BLOCK_BYTES)
+        b0 = half * 4
+        o0 = tile_base + (b0 + 0) * BLOCK_BYTES + tid
+        v0 = o0 < n_elems
+        k0 = r0 >= p
+        packed = packed | (k0.to(tl.uint8) << (b0 + 0))
+        tl.store(out_ptr + o0, tl.where(k0, tl.load(x_ptr + o0, mask=v0, other=0.0).to(tl.float32) * inv_keep, 0.0).to(tl.bfloat16), mask=v0)
+
+        o1 = tile_base + (b0 + 1) * BLOCK_BYTES + tid
+        v1 = o1 < n_elems
+        k1 = r1 >= p
+        packed = packed | (k1.to(tl.uint8) << (b0 + 1))
+        tl.store(out_ptr + o1, tl.where(k1, tl.load(x_ptr + o1, mask=v1, other=0.0).to(tl.float32) * inv_keep, 0.0).to(tl.bfloat16), mask=v1)
+
+        o2 = tile_base + (b0 + 2) * BLOCK_BYTES + tid
+        v2 = o2 < n_elems
+        k2 = r2 >= p
+        packed = packed | (k2.to(tl.uint8) << (b0 + 2))
+        tl.store(out_ptr + o2, tl.where(k2, tl.load(x_ptr + o2, mask=v2, other=0.0).to(tl.float32) * inv_keep, 0.0).to(tl.bfloat16), mask=v2)
+
+        o3 = tile_base + (b0 + 3) * BLOCK_BYTES + tid
+        v3 = o3 < n_elems
+        k3 = r3 >= p
+        packed = packed | (k3.to(tl.uint8) << (b0 + 3))
+        tl.store(out_ptr + o3, tl.where(k3, tl.load(x_ptr + o3, mask=v3, other=0.0).to(tl.float32) * inv_keep, 0.0).to(tl.bfloat16), mask=v3)
     tl.store(mask_ptr + pid * BLOCK_BYTES + tid, packed)
 
 
@@ -427,19 +444,25 @@ def _bitpack_dropout_dual_fwd_kernel(
     s_base = tl.load(seed_ptr)
     s1 = s_base + off1
     s2 = s_base + off2
+    rng_base = (pid * (BLOCK_BYTES * 2) + tid).to(tl.int32)
     pk1 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
     pk2 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
-    for b in tl.static_range(8):
-        offs = tile_base + b * BLOCK_BYTES + tid
-        valid = offs < n_elems
-        x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-        oi = offs.to(tl.int32)
-        k1 = tl.rand(s1, oi) >= p1
-        k2 = tl.rand(s2, oi) >= p2
-        pk1 = pk1 | (k1.to(tl.uint8) << b)
-        pk2 = pk2 | (k2.to(tl.uint8) << b)
-        tl.store(out1_ptr + offs, tl.where(k1, x * inv_keep1, 0.0).to(tl.bfloat16), mask=valid)
-        tl.store(out2_ptr + offs, tl.where(k2, x * inv_keep2, 0.0).to(tl.bfloat16), mask=valid)
+    for half in tl.static_range(2):
+        a0, a1, a2, a3 = tl.rand4x(s1, rng_base + half * BLOCK_BYTES)
+        b0, b1, b2, b3 = tl.rand4x(s2, rng_base + half * BLOCK_BYTES)
+        base_b = half * 4
+        for j in tl.static_range(4):
+            offs = tile_base + (base_b + j) * BLOCK_BYTES + tid
+            valid = offs < n_elems
+            x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+            ra_j = a0 if j == 0 else (a1 if j == 1 else (a2 if j == 2 else a3))
+            rb_j = b0 if j == 0 else (b1 if j == 1 else (b2 if j == 2 else b3))
+            k1 = ra_j >= p1
+            k2 = rb_j >= p2
+            pk1 = pk1 | (k1.to(tl.uint8) << (base_b + j))
+            pk2 = pk2 | (k2.to(tl.uint8) << (base_b + j))
+            tl.store(out1_ptr + offs, tl.where(k1, x * inv_keep1, 0.0).to(tl.bfloat16), mask=valid)
+            tl.store(out2_ptr + offs, tl.where(k2, x * inv_keep2, 0.0).to(tl.bfloat16), mask=valid)
     tl.store(mask1_ptr + pid * BLOCK_BYTES + tid, pk1)
     tl.store(mask2_ptr + pid * BLOCK_BYTES + tid, pk2)
 
@@ -495,23 +518,31 @@ def _bitpack_dropout_triple_fwd_kernel(
     s1 = s_base + off1
     s2 = s_base + off2
     s3 = s_base + off3
+    rng_base = (pid * (BLOCK_BYTES * 2) + tid).to(tl.int32)
     pk1 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
     pk2 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
     pk3 = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
-    for b in tl.static_range(8):
-        offs = tile_base + b * BLOCK_BYTES + tid
-        valid = offs < n_elems
-        x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-        oi = offs.to(tl.int32)
-        k1 = tl.rand(s1, oi) >= p1
-        k2 = tl.rand(s2, oi) >= p2
-        k3 = tl.rand(s3, oi) >= p3
-        pk1 = pk1 | (k1.to(tl.uint8) << b)
-        pk2 = pk2 | (k2.to(tl.uint8) << b)
-        pk3 = pk3 | (k3.to(tl.uint8) << b)
-        tl.store(out1_ptr + offs, tl.where(k1, x * inv_keep1, 0.0).to(tl.bfloat16), mask=valid)
-        tl.store(out2_ptr + offs, tl.where(k2, x * inv_keep2, 0.0).to(tl.bfloat16), mask=valid)
-        tl.store(out3_ptr + offs, tl.where(k3, x * inv_keep3, 0.0).to(tl.bfloat16), mask=valid)
+    for half in tl.static_range(2):
+        a0, a1, a2, a3 = tl.rand4x(s1, rng_base + half * BLOCK_BYTES)
+        b0, b1, b2, b3 = tl.rand4x(s2, rng_base + half * BLOCK_BYTES)
+        c0, c1, c2, c3 = tl.rand4x(s3, rng_base + half * BLOCK_BYTES)
+        base_b = half * 4
+        for j in tl.static_range(4):
+            offs = tile_base + (base_b + j) * BLOCK_BYTES + tid
+            valid = offs < n_elems
+            x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+            ra_j = a0 if j == 0 else (a1 if j == 1 else (a2 if j == 2 else a3))
+            rb_j = b0 if j == 0 else (b1 if j == 1 else (b2 if j == 2 else b3))
+            rc_j = c0 if j == 0 else (c1 if j == 1 else (c2 if j == 2 else c3))
+            k1 = ra_j >= p1
+            k2 = rb_j >= p2
+            k3 = rc_j >= p3
+            pk1 = pk1 | (k1.to(tl.uint8) << (base_b + j))
+            pk2 = pk2 | (k2.to(tl.uint8) << (base_b + j))
+            pk3 = pk3 | (k3.to(tl.uint8) << (base_b + j))
+            tl.store(out1_ptr + offs, tl.where(k1, x * inv_keep1, 0.0).to(tl.bfloat16), mask=valid)
+            tl.store(out2_ptr + offs, tl.where(k2, x * inv_keep2, 0.0).to(tl.bfloat16), mask=valid)
+            tl.store(out3_ptr + offs, tl.where(k3, x * inv_keep3, 0.0).to(tl.bfloat16), mask=valid)
     tl.store(mask1_ptr + pid * BLOCK_BYTES + tid, pk1)
     tl.store(mask2_ptr + pid * BLOCK_BYTES + tid, pk2)
     tl.store(mask3_ptr + pid * BLOCK_BYTES + tid, pk3)

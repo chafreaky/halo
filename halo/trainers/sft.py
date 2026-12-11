@@ -150,7 +150,8 @@ class _SM120FP8LoRACallback(TrainerCallback):
             # Pre-transposed per-row FP8 backward beats NVFP4 quant overhead on B200/SM100 and SM90.
             _nvfp4_mod.FUSE_SM120_NVFP4_BWD = False
             _fp8_mod.CACHE_FP8_TRANSPOSE = True
-            save_bf16_act = tokens <= 8192
+            free_gib_init = torch.cuda.mem_get_info()[0] / (1024**3)
+            save_bf16_act = tokens <= 8192 or (tokens <= 16384 and free_gib_init >= 120.0)
             _fp8_mod.SAVE_BF16_LORA_ACT = save_bf16_act
             install_fp8_fa4_forward()
         if model_type == "muse_glimmer" and tokens > 32768:
