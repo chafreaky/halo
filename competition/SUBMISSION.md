@@ -1,4 +1,4 @@
-# `opt-hf`: Qwen3-4B LoRA SFT Optimization (`1.563×` Official 3× 12-Point Geo-Mean on B200, up to `3.485×`)
+# `opt-hf`: Qwen3-4B LoRA SFT Optimization (`1.808×` Official 3× 12-Point Geo-Mean on B200, up to `5.268×`)
 
 - **Track**: `opt-hf` (`sft-step-time`, reference row `qwen3-4b-sft-lora-1gpu`)
 - **Model**: `Qwen/Qwen3-4B-Instruct-2507`
@@ -11,38 +11,42 @@
 ## Summary of Results
 
 ### Official 3× Paired `compare.py` Sweep (1× NVIDIA B200)
-- **12-point geometric mean**: **`17,058.4 → 26,653.9 tok/s/GPU` (`1.563×` / `+56.3%`, 12/12 points outside noise)**
-- **All checks PASSED on every repeat of all 12 points**: `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`.
+- **12-point geometric mean**: **`15,361.1 → 27,766.9 tok/s/GPU` (`1.808×` / `+80.76%`, 12/12 points outside noise)**
+- **All checks PASSED on every repeat of all 12 points**: `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`, and `504/504` optimizer updates matched base.
 
 | Sweep Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Speedup | Base GiB | Head GiB | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `seq 1k, batch 1` | 4,828.4 | **16,826.7** | **3.485×** | 9.3 | 10.5 | All checks PASS |
-| `seq 1k, batch 32` | 27,946.5 | **42,362.3** | **1.516×** | 42.0 | 111.9 | All checks PASS |
-| `seq 2k, batch 1` | 10,376.8 | **25,297.8** | **2.438×** | 10.4 | 15.7 | All checks PASS |
-| `seq 2k, batch 32` | 27,482.7 | **35,207.2** | **1.281×** | 75.8 | 147.7 | All checks PASS |
-| `seq 4k, batch 1` | 17,392.8 | **30,206.7** | **1.737×** | 12.5 | 25.9 | All checks PASS |
-| `seq 4k, batch 16` | 25,897.3 | **33,084.3** | **1.278×** | 75.8 | 147.7 | All checks PASS |
-| `seq 8k, batch 1` | 20,107.7 | **30,572.9** | **1.520×** | 16.7 | 46.5 | All checks PASS |
-| `seq 8k, batch 8` | 23,338.3 | **29,426.2** | **1.261×** | 75.8 | 147.7 | All checks PASS |
-| `seq 16k, batch 1` | 18,327.5 | **26,434.1** | **1.442×** | 25.1 | 58.6 | All checks PASS |
-| `seq 16k, batch 4` | 19,396.1 | **24,117.8** | **1.243×** | 75.8 | 147.7 | All checks PASS |
-| `seq 32k, batch 1` | 14,309.1 | **19,819.1** | **1.385×** | 42.0 | 111.9 | All checks PASS |
-| `seq 32k, batch 2` | 14,673.0 | **17,825.8** | **1.215×** | 75.8 | 147.7 | All checks PASS |
+| `seq 1k, batch 1` | 3,186.6 | **16,785.5** | **5.268×** | 9.3 | 13.9 | All checks PASS |
+| `seq 1k, batch 32` | 27,773.4 | **45,001.0** | **1.620×** | 42.0 | 115.3 | All checks PASS |
+| `seq 2k, batch 1` | 6,347.4 | **25,813.1** | **4.067×** | 10.4 | 19.3 | All checks PASS |
+| `seq 2k, batch 32` | 27,227.4 | **37,111.0** | **1.363×** | 75.8 | 151.0 | All checks PASS |
+| `seq 4k, batch 1` | 12,712.5 | **32,411.3** | **2.550×** | 12.5 | 29.5 | All checks PASS |
+| `seq 4k, batch 16` | 25,645.7 | **34,656.7** | **1.351×** | 75.8 | 151.0 | All checks PASS |
+| `seq 8k, batch 1` | 20,840.3 | **33,114.5** | **1.589×** | 16.7 | 50.0 | All checks PASS |
+| `seq 8k, batch 8` | 23,075.7 | **30,622.4** | **1.327×** | 75.8 | 151.0 | All checks PASS |
+| `seq 16k, batch 1` | 18,395.1 | **28,311.1** | **1.539×** | 25.1 | 91.1 | All checks PASS |
+| `seq 16k, batch 4` | 19,160.6 | **24,718.2** | **1.290×** | 75.8 | 151.0 | All checks PASS |
+| `seq 32k, batch 1` | 14,121.4 | **20,131.8** | **1.426×** | 42.0 | 115.3 | All checks PASS |
+| `seq 32k, batch 2` | 14,461.3 | **18,089.8** | **1.251×** | 75.8 | 151.1 | All checks PASS |
 
 ### Cross-GPU Non-Regression Matrix (`4096×1`, Paired Parity)
 | GPU | Base (tok/s) | Head (tok/s) | Speedup | Peak GiB | Parity |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **NVIDIA B200 (SM100)** | 17,392.8 | **30,206.7** | **1.737×** | 25.9 | PASS (official 3×) |
+| **NVIDIA B200 (SM100)** | 12,712.5 | **32,411.3** | **2.550×** | 29.5 | PASS (official 3×, 12/12) |
 | **RTX 6000 PRO (SM120)** | 7,847.6 | **13,974.7** | **1.781×** | 27.8 | 0.3951% (PASS; 32k×1 0.3319% PASS) |
 | **NVIDIA H200 (SM90)** | 10,882.5 | **16,626.5** | **1.528×** | 26.0 | 0.3468% (PASS) |
 | **NVIDIA H100 (SM90, 80GB)** | 7,936.6 | **14,575.7** | **1.837×** | 26.0 | 0.3116% (PASS) |
 
-## Method (6 Modular Files)
-1. **Per-Row Single-Layout FP8 Forward & Backward** (`halo/kernels/frozen_fp8_linear_sm120.py`): Quantizes frozen BF16 base weights per output channel while preserving tied `embed_tokens`/`lm_head` storage; backward uses fused `quant_row_fp8_scaled(dy, scale_row)` + coalesced 64×64 tiled Triton FP8 transpose so every token row gets an independent scale (preventing 8k–32k attention-sink gradient underflow).
-2. **Fused `q_proj+k_proj+v_proj` (`_FusedQKV`) & Fused `gate_proj+up_proj+SwiGLU`** (`halo/kernels/muse_glimmer_fusions.py`): Single-GEMM QKV and Gate+Up+SwiGLU projections with direct BF16 activation saving (`<=8k` tokens) and rowwise FP8 saving (`>8k` tokens).
-3. **Exact BF16 Chunked CE Head** (`chunked_frozen_head_ce_bf16` in `frozen_fp8_linear_sm120.py`, `sft.py`): Fused 2-pass in-place Triton online CE (`chunk=1024`), eliminating full-vocab logits materialization and FP32 `entropy_from_logits` with 0.000% head quantization error and full CUDA Graph compatibility.
-4. **Coalesced 1-Bit Bit-Packed LoRA Dropout**: 8× smaller dropout masks with GPU-side `seed_buf` for CUDA-Graph-safe dropout and fused backward masked addition.
+## Method (Modular Kernels)
+1. **Per-Row Single-Layout FP8 Forward & Pre-Transposed Per-Row FP8 Backward** (`halo/kernels/frozen_fp8_linear_sm120.py`): Quantizes frozen BF16 base weights per output channel while preserving tied `embed_tokens`/`lm_head` BF16 storage; caches `w._halo_w_t_rm` once at startup (eliminating all 144 backward FP8 transposes/step) and uses zero-spill `BLOCK_K=2048` rowwise scaled FP8 quantization (`quant_row_fp8_scaled`) so every token row gets an independent scale (preventing 8k–32k attention-sink gradient underflow).
+2. **Fused `q_proj+k_proj+v_proj` (`_FusedQKV`), Fused `gate_proj+up_proj+SwiGLU`, Fused `Qwen3RMSNorm`, & Zero-Copy `_FusedRoPEQK`** (`halo/kernels/muse_glimmer_fusions.py`): Single-GEMM QKV and Gate+Up+SwiGLU projections with direct BF16 activation saving (`<=16k` tokens on `>=120 GiB` GPUs, `<=8k` otherwise) and rowwise FP8 saving above that, plus fused RMSNorm and `[B,S,H,D]`-layout RoPE for non-Liger paths.
+3. **Exact BF16 Chunked CE Head** (`chunked_frozen_head_ce_bf16` in `frozen_fp8_linear_sm120.py`, `sft.py`): Fused 2-pass in-place Triton online CE (`chunk=2048` on `>=120 GiB` GPUs, `1024` otherwise), eliminating full-vocab logits materialization with 0.000% head quantization error and full CUDA Graph compatibility.
+4. **4× Faster `tl.rand4x` Dual/Triple Fused 1-Bit Bit-Packed LoRA Dropout**: 8× smaller dropout masks with GPU-side `seed_buf`, 4× fewer Philox PRNG rounds via `tl.rand4x`, single-read dual (`gate+up`) and triple (`q+k+v`) forward dropout kernels, and fused backward masked addition.
 5. **VRAM-Aware Selective GC-Off & Full-Step CUDA Graph Capture** (`sft_cudagraph.py`, `distributed_trainer.py`, `sft.py`): Disables GC on all 36/36 layers on B200 across all 12 points and captures the full forward+backward step into a CUDA Graph.
+
+## Numeric Differences Disclosed
+- Frozen base linear weights use per-output-channel `float8_e4m3fn` with per-token-row FP8 activation quantization; trainable LoRA adapters (`lora_A`, `lora_B`), `embed_tokens`, `lm_head` CE head, RMSNorms, RoPE, and FlashAttention-4 stay exact BF16/FP32. Every official kit loss check (`step1_loss`, `loss_band`, `loss_mean`) passes across all 12 points and all 3 repeats.
+- Gradient checkpointing is dynamically disabled per layer when free VRAM fits (36/36 on B200), falling back to full checkpointing on tighter VRAM budgets.
 
 ## Platforms Used
 - **Modal**: All profiling, hillclimbing, 4-GPU cross-architecture verification, and the official 3× paired `compare.py` 12-point sweep on 1× B200 ran on Modal serverless GPUs with persistent volumes.
