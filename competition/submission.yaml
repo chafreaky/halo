@@ -16,7 +16,7 @@ description: >-
 base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --seq 4k --batch 1 --out /tmp/muse_measure"
+  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1"
   config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"
   gpus: 1
   hardware: "RTX 6000 PRO"
