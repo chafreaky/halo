@@ -587,7 +587,7 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
             def _mlp_fwd(self, x: torch.Tensor, _orig=orig_fwd):
                 if x.is_cuda and x.dtype == torch.bfloat16 and not torch.compiler.is_compiling():
                     fgu = getattr(self, "_halo_fused_gu", None)
-                    if fgu is not None and (x.numel() // x.shape[-1]) % 16 == 0 and x.numel() % 8 == 0:
+                    if fgu is not None and x.numel() > 0:
                         gp, up = self.gate_proj, self.up_proj
                         if (
                             not gp.merged
@@ -610,8 +610,11 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
                                 else float(du.p)
                             )
                             w_gu_fp8, scale_fwd, scale_bwd = fgu
+                            m_rows = x.numel() // x.shape[-1]
+                            pad_m = (16 - (m_rows % 16)) % 16
+                            x_in = F.pad(x.reshape(m_rows, -1), (0, 0, 0, pad_m)) if pad_m else x
                             act = _FusedGateUpSwiGLU.apply(
-                                x,
+                                x_in,
                                 w_gu_fp8,
                                 scale_fwd,
                                 scale_bwd,
@@ -624,6 +627,8 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
                                 float(up.scaling[au]),
                                 drop_u,
                             )
+                            if pad_m:
+                                act = act[:m_rows].view(*x.shape[:-1], -1)
                             return self.down_proj(act)
                     return self.down_proj(fused_swiglu(self.gate_proj(x), self.up_proj(x)))
                 return _orig(self, x)
