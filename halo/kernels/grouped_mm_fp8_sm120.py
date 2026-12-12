@@ -332,6 +332,12 @@ def run_grouped_mm_fp8_prequant(
             and w_fp8.stride(2) == k_size
             and w_fp8.stride(0) == k_size * n_size
         )
+        if is_nn:
+            w_nt = getattr(w_fp8, "_halo_fp8_fwd_nt", None)
+            if w_nt is not None:
+                w_fp8 = w_nt
+                is_nn = False
+                is_nt = True
         if is_nn or is_nt:
             _ensure_tma_allocator()
             if total_rows >= 16384:
@@ -470,6 +476,11 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
         return 0
     cap = torch.cuda.get_device_capability()
     has_fp4 = cap[0] in (10, 12)
+    cache_hopper_nt = (
+        cap[0] == 9
+        and torch.cuda.get_device_properties(0).total_memory >= 100 * (1024**3)
+        and env_flag("HALO_INKLING_HOPPER_FP8_NT", True)
+    )
     use_mxfp4_bwd = has_fp4 and env_flag("HALO_INKLING_MXFP4_BWD", True)
     use_nvfp4_fwd = has_fp4 and env_flag("HALO_INKLING_NVFP4_FWD", True)
     use_mxfp4_gu_fwd = has_fp4 and env_flag("HALO_INKLING_MXFP4_GU_FWD", False)
@@ -536,6 +547,12 @@ def quantize_frozen_inkling_experts_fp8(model: torch.nn.Module) -> int:
                     freed_bytes += w.numel() * w.element_size() - w_fp8.numel() * w_fp8.element_size()
                     param.data = w_fp8
                     setattr(param, "_halo_orig_k", K)
+                    if cache_hopper_nt:
+                        # Hopper wgmma FP8 requires K-major B; store [E, N, K] view as [E, K, N] (stride(1)==1)
+                        # so forward uses _tma_grouped_mm_fp8_nt_kernel (10x faster than _nn on SM90).
+                        w_fp8_nt = w_fp8.transpose(1, 2).contiguous().transpose(1, 2)
+                        setattr(param, "_halo_fp8_fwd_nt", w_fp8_nt)
+                        freed_bytes -= w_fp8_nt.numel() * w_fp8_nt.element_size()
                 setattr(param, FP8_SCALE_ATTR, scales)
                 if bwd_q is not None:
                     setattr(param, "_halo_mxfp4_bwd_q", bwd_q)
