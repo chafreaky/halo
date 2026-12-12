@@ -884,7 +884,7 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
             def _mlp_fwd(self, x: torch.Tensor, _orig=orig_fwd):
                 if x.is_cuda and x.dtype == torch.bfloat16 and not torch.compiler.is_compiling():
                     fgu = getattr(self, "_halo_fused_gu", None)
-                    if fgu is not None and (x.numel() // x.shape[-1]) % 16 == 0 and x.numel() % 8 == 0:
+                    if fgu is not None and x.numel() > 0:
                         gp, up = self.gate_proj, self.up_proj
                         if (
                             not gp.merged
@@ -907,8 +907,11 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
                                 else float(du.p)
                             )
                             w_gu_fp8, scale_fwd, scale_bwd = fgu
+                            m_rows = x.numel() // x.shape[-1]
+                            pad_m = (16 - (m_rows % 16)) % 16
+                            x_in = F.pad(x.reshape(m_rows, -1), (0, 0, 0, pad_m)) if pad_m else x
                             act = _FusedGateUpSwiGLU.apply(
-                                x,
+                                x_in,
                                 w_gu_fp8,
                                 scale_fwd,
                                 scale_bwd,
@@ -921,6 +924,8 @@ def patch_muse_glimmer_fusions(model: nn.Module) -> int:
                                 float(up.scaling[au]),
                                 drop_u,
                             )
+                            if pad_m:
+                                act = act[:m_rows].view(*x.shape[:-1], -1)
                             return self.down_proj(act)
                     return self.down_proj(fused_swiglu(self.gate_proj(x), self.up_proj(x)))
                 return _orig(self, x)
@@ -1222,12 +1227,19 @@ def fuse_qwen3_qkv_fp8(model: nn.Module) -> int:
                 drop_q = 0.0 if (not _qp.training or isinstance(dq_m, nn.Identity) or getattr(dq_m, "p", 1.0) == 0.0) else float(dq_m.p)
                 drop_k = 0.0 if (not _kp.training or isinstance(dk_m, nn.Identity) or getattr(dk_m, "p", 1.0) == 0.0) else float(dk_m.p)
                 drop_v = 0.0 if (not _vp.training or isinstance(dv_m, nn.Identity) or getattr(dv_m, "p", 1.0) == 0.0) else float(dv_m.p)
+                m_rows = x.numel() // x.shape[-1]
+                pad_m = (16 - (m_rows % 16)) % 16
+                x_in = F.pad(x.reshape(m_rows, -1), (0, 0, 0, pad_m)) if pad_m else x
                 q, k, v = _FusedQKV.apply(
-                    x, _w, _sf, _sb, _qd, _kd, _vd,
+                    x_in, _w, _sf, _sb, _qd, _kd, _vd,
                     _qp.lora_A[aq].weight, _qp.lora_B[aq].weight, float(_qp.scaling[aq]), drop_q,
                     _kp.lora_A[ak].weight, _kp.lora_B[ak].weight, float(_kp.scaling[ak]), drop_k,
                     _vp.lora_A[av].weight, _vp.lora_B[av].weight, float(_vp.scaling[av]), drop_v,
                 )
+                if pad_m:
+                    q = q[:m_rows].view(*x.shape[:-1], _qd)
+                    k = k[:m_rows].view(*x.shape[:-1], _kd)
+                    v = v[:m_rows].view(*x.shape[:-1], _vd)
                 _cache[0] = x
                 _cache[1] = k
                 _cache[2] = v
