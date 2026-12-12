@@ -842,14 +842,18 @@ def _install_fp8_linear_patch() -> None:
             and input.dtype == torch.bfloat16
         ):
             m_rows = input.numel() // input.shape[-1]
-            if m_rows > 0 and m_rows % 16 == 0:
-                return _FrozenSingleFP8Linear.apply(
-                    input, w, w._halo_single_fp8_scale_fwd, w._halo_single_fp8_scale_bwd, self.bias
+            if m_rows > 0:
+                if m_rows % 16 == 0:
+                    return _FrozenSingleFP8Linear.apply(
+                        input, w, w._halo_single_fp8_scale_fwd, w._halo_single_fp8_scale_bwd, self.bias
+                    )
+                # Zero-pad M to multiple of 16 (zero extra weight VRAM inside CUDA Graphs, exact zero grad on pad rows):
+                pad_m = 16 - (m_rows % 16)
+                x_pad = F.pad(input.reshape(m_rows, input.shape[-1]), (0, 0, 0, pad_m))
+                out = _FrozenSingleFP8Linear.apply(
+                    x_pad, w, w._halo_single_fp8_scale_fwd, w._halo_single_fp8_scale_bwd, self.bias
                 )
-            # Safe fallback for unaligned M % 16 != 0 (short/odd hidden test shapes):
-            sf = w._halo_single_fp8_scale_fwd
-            w_bf16 = (w.to(torch.float32) * (sf.t() if sf.ndim == 2 else sf)).to(input.dtype)
-            return F.linear(input, w_bf16, self.bias)
+                return out[:m_rows].view(*input.shape[:-1], w.shape[0])
         return _prev(self, input)
 
     nn.Linear.forward = _patched_linear_forward
