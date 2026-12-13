@@ -103,7 +103,7 @@ finetune:
   post: ""
 
 partner:
-  used: "Modal (serverless RTX PRO 6000, B200, H200, and H100 GPUs + persistent volumes for profiling, hillclimbing, cross-GPU verification, and official 3x compare.py sweeps)"
+  used: "Modal (serverless RTX PRO 6000, B200, H200, and H100 GPUs + persistent volumes for profiling, hillclimbing, 4-GPU cross-architecture verification, and official 3x compare.py sweeps) and Hugging Face Spaces (public writeup hosted at cfkydev/halo-opt-meta-writeup)."
   url: ""
   video: ""
 

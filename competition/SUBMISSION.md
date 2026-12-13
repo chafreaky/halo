@@ -40,10 +40,15 @@
 6. **VRAM-Aware Selective GC-Off & Full-Step CUDA Graph Capture** (`halo/kernels/sft_cudagraph.py`, `halo/trainers/distributed_trainer.py`, `halo/trainers/sft.py`): Disables GC on all `52/52` layers at `<=4k` tokens (scaling smoothly down to `1/52` at `32k`), and captures the entire 52-layer forward+backward pass into a CUDA Graph.
 
 ## Platforms Used
-- **Modal**: All profiling, iterative benchmarking, cross-GPU verification (RTX PRO 6000, B200, H200, H100), and official 3× `compare.py` sweeps ran on Modal serverless GPUs with persistent volumes.
+- **Modal**: All profiling, iterative benchmarking, 4-GPU cross-architecture verification (RTX PRO 6000, B200, H200, H100), and official 3× `compare.py` sweeps ran on Modal serverless GPUs with persistent volumes.
+- **Hugging Face Spaces**: Public competition writeup hosted at `cfkydev/halo-opt-meta-writeup`.
 
 ## How to Reproduce
 ```bash
+# Single-point reproduce command (matches submission.yaml run.command)
+python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
+
+# Full 3x paired reference sweep across all 1k-32k points
 python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu \
     --base d18283633f241412d888c2d9a3c3858698be38bd --repeats 3
 ```
