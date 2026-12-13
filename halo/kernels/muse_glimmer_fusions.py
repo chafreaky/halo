@@ -99,6 +99,79 @@ def _rmsnorm_bwd_dx_kernel(
     tl.store(dx_ptr + row * stride_dxm + cols, dx.to(tl.bfloat16), mask=mask)
 
 
+@triton.jit
+def _rmsnorm_fwd_multirow_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    rstd_ptr,
+    stride_xm,
+    stride_ym,
+    M,
+    D: tl.constexpr,
+    eps,
+    HAS_WEIGHT: tl.constexpr,
+    CENTERED: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    cols = tl.arange(0, BLOCK_D)
+    row_mask = rows < M
+    col_mask = cols < D
+    mask = row_mask[:, None] & col_mask[None, :]
+    x = tl.load(x_ptr + rows[:, None] * stride_xm + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    mean_sq = tl.sum(x * x, axis=1) / D
+    rstd = tl.rsqrt(mean_sq + eps)
+    tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+    out = x * rstd[:, None]
+    if HAS_WEIGHT:
+        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if CENTERED:
+            out = out * (1.0 + w[None, :])
+        else:
+            out = out * w[None, :]
+    tl.store(y_ptr + rows[:, None] * stride_ym + cols[None, :], out.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _rmsnorm_bwd_dx_multirow_kernel(
+    dy_ptr,
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    dx_ptr,
+    stride_dym,
+    stride_xm,
+    stride_dxm,
+    M,
+    D: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    CENTERED: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    cols = tl.arange(0, BLOCK_D)
+    row_mask = rows < M
+    col_mask = cols < D
+    mask = row_mask[:, None] & col_mask[None, :]
+    dy = tl.load(dy_ptr + rows[:, None] * stride_dym + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + rows[:, None] * stride_xm + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0)
+    if HAS_WEIGHT:
+        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+        g = dy * (1.0 + w[None, :]) if CENTERED else dy * w[None, :]
+    else:
+        g = dy
+    dot = tl.sum(g * x, axis=1)
+    c = (dot / D) * rstd * rstd
+    dx = (g - x * c[:, None]) * rstd[:, None]
+    tl.store(dx_ptr + rows[:, None] * stride_dxm + cols[None, :], dx.to(tl.bfloat16), mask=mask)
+
+
 class _FusedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor | None, eps: float, centered: bool):
@@ -111,24 +184,50 @@ class _FusedRMSNorm(torch.autograd.Function):
         y_2d = torch.empty((m, d), device=x.device, dtype=torch.bfloat16)
         rstd = torch.empty((m,), device=x.device, dtype=torch.float32)
         block_d = triton.next_power_of_2(d)
-        num_warps = 2 if block_d <= 256 else (4 if block_d <= 2048 else 8)
         has_weight = weight is not None
         w_arg = weight if has_weight else x_2d
-        _rmsnorm_fwd_kernel[(m,)](
-            x_2d,
-            w_arg,
-            y_2d,
-            rstd,
-            x_2d.stride(0),
-            y_2d.stride(0),
-            D=d,
-            eps=float(eps),
-            HAS_WEIGHT=has_weight,
-            CENTERED=centered,
-            BLOCK_D=block_d,
-            num_warps=num_warps,
-        )
-        ctx.save_for_backward(x_2d, rstd, weight if has_weight else torch.empty(0, device=x.device))
+        if block_d <= 256 and m >= 64:
+            rows_per_cta = 16 if block_d <= 128 else 8
+            _rmsnorm_fwd_multirow_kernel[(triton.cdiv(m, rows_per_cta),)](
+                x_2d,
+                w_arg,
+                y_2d,
+                rstd,
+                x_2d.stride(0),
+                y_2d.stride(0),
+                m,
+                D=d,
+                eps=float(eps),
+                HAS_WEIGHT=has_weight,
+                CENTERED=centered,
+                ROWS_PER_CTA=rows_per_cta,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+        else:
+            num_warps = 2 if block_d <= 256 else (4 if block_d <= 2048 else 8)
+            _rmsnorm_fwd_kernel[(m,)](
+                x_2d,
+                w_arg,
+                y_2d,
+                rstd,
+                x_2d.stride(0),
+                y_2d.stride(0),
+                D=d,
+                eps=float(eps),
+                HAS_WEIGHT=has_weight,
+                CENTERED=centered,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+        save_fp8 = (not has_weight or not weight.requires_grad) and d >= 1024 and (m * d) >= 65536 * 2048
+        if save_fp8:
+            x_fp8, x_s = quant_row_fp8(x_2d)
+            ctx.save_for_backward(x_fp8, x_s, rstd, weight if has_weight else torch.empty(0, device=x.device))
+            ctx.saved_fp8 = True
+        else:
+            ctx.save_for_backward(x_2d, rstd, weight if has_weight else torch.empty(0, device=x.device))
+            ctx.saved_fp8 = False
         ctx.has_weight = has_weight
         ctx.centered = centered
         ctx.orig_shape = orig_shape
@@ -136,7 +235,11 @@ class _FusedRMSNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        x_2d, rstd, weight = ctx.saved_tensors
+        if ctx.saved_fp8:
+            x_fp8, x_s, rstd, weight = ctx.saved_tensors
+            x_2d = dequant_row_fp8_bf16(x_fp8, x_s)
+        else:
+            x_2d, rstd, weight = ctx.saved_tensors
         orig_shape = ctx.orig_shape
         d = orig_shape[-1]
         dy_2d = grad_output.reshape(-1, d)
@@ -147,23 +250,43 @@ class _FusedRMSNorm(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             dx_2d = torch.empty((m, d), device=dy_2d.device, dtype=torch.bfloat16)
             block_d = triton.next_power_of_2(d)
-            num_warps = 2 if block_d <= 256 else (4 if block_d <= 2048 else 8)
             w_arg = weight if ctx.has_weight else dy_2d
-            _rmsnorm_bwd_dx_kernel[(m,)](
-                dy_2d,
-                x_2d,
-                w_arg,
-                rstd,
-                dx_2d,
-                dy_2d.stride(0),
-                x_2d.stride(0),
-                dx_2d.stride(0),
-                D=d,
-                HAS_WEIGHT=ctx.has_weight,
-                CENTERED=ctx.centered,
-                BLOCK_D=block_d,
-                num_warps=num_warps,
-            )
+            if block_d <= 256 and m >= 64:
+                rows_per_cta = 16 if block_d <= 128 else 8
+                _rmsnorm_bwd_dx_multirow_kernel[(triton.cdiv(m, rows_per_cta),)](
+                    dy_2d,
+                    x_2d,
+                    w_arg,
+                    rstd,
+                    dx_2d,
+                    dy_2d.stride(0),
+                    x_2d.stride(0),
+                    dx_2d.stride(0),
+                    m,
+                    D=d,
+                    HAS_WEIGHT=ctx.has_weight,
+                    CENTERED=ctx.centered,
+                    ROWS_PER_CTA=rows_per_cta,
+                    BLOCK_D=block_d,
+                    num_warps=4,
+                )
+            else:
+                num_warps = 2 if block_d <= 256 else (4 if block_d <= 2048 else 8)
+                _rmsnorm_bwd_dx_kernel[(m,)](
+                    dy_2d,
+                    x_2d,
+                    w_arg,
+                    rstd,
+                    dx_2d,
+                    dy_2d.stride(0),
+                    x_2d.stride(0),
+                    dx_2d.stride(0),
+                    D=d,
+                    HAS_WEIGHT=ctx.has_weight,
+                    CENTERED=ctx.centered,
+                    BLOCK_D=block_d,
+                    num_warps=num_warps,
+                )
             dx_2d = dx_2d.reshape(orig_shape)
         dw = None
         if ctx.has_weight and ctx.needs_input_grad[1]:
@@ -312,10 +435,21 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
         x_2d = x.reshape(-1, h_dim)
         m = x_2d.shape[0]
 
-        a_fp8, a_s = quant_row_fp8(x_2d)
-        gu_2d = torch._scaled_mm(
-            a_fp8, w_gu_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, out_dtype=torch.bfloat16
-        )
+        import halo.kernels.frozen_fp8_linear_sm120 as _fp8_mod  # noqa: PLC0415
+
+        nvfp4_fwd = getattr(w_gu_fp8, "_halo_nvfp4_fwd", None)
+        if nvfp4_fwd is not None:
+            from halo.kernels.nvfp4_bwd_sm120 import nvfp4_fwd_mm  # noqa: PLC0415
+
+            w_fwd_q, s_fwd_q, w_inv_f = nvfp4_fwd
+            gu_2d, out_beta = nvfp4_fwd_mm(x_2d, w_fwd_q, s_fwd_q, w_inv_f)
+            a_fp8, a_s = (None, None) if _fp8_mod.SAVE_BF16_LORA_ACT else quant_row_fp8(x_2d)
+        else:
+            a_fp8, a_s = quant_row_fp8(x_2d)
+            gu_2d = torch._scaled_mm(
+                a_fp8, w_gu_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, out_dtype=torch.bfloat16
+            )
+            out_beta = 1.0
 
         la_g_bf16 = la_g if la_g.dtype == torch.bfloat16 else la_g.to(torch.bfloat16)
         lb_g_bf16 = lb_g if lb_g.dtype == torch.bfloat16 else lb_g.to(torch.bfloat16)
@@ -329,9 +463,9 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
             xl_g, mask_g = bitpack_dropout_fwd(x_2d, drop_g) if drop_g > 0.0 else (x_2d, empty_u8)
             xl_u, mask_u = bitpack_dropout_fwd(x_2d, drop_u) if drop_u > 0.0 else (x_2d, empty_u8)
         h_g = F.linear(xl_g, la_g_bf16)
-        torch.addmm(gu_2d[:, :i_dim], h_g, lb_g_bf16.t(), beta=1.0, alpha=scale_g, out=gu_2d[:, :i_dim])
+        torch.addmm(gu_2d[:, :i_dim], h_g, lb_g_bf16.t(), beta=out_beta, alpha=scale_g, out=gu_2d[:, :i_dim])
         h_u = F.linear(xl_u, la_u_bf16)
-        torch.addmm(gu_2d[:, i_dim:], h_u, lb_u_bf16.t(), beta=1.0, alpha=scale_u, out=gu_2d[:, i_dim:])
+        torch.addmm(gu_2d[:, i_dim:], h_u, lb_u_bf16.t(), beta=out_beta, alpha=scale_u, out=gu_2d[:, i_dim:])
 
         out_2d = torch.empty((m, i_dim), device=x.device, dtype=torch.bfloat16)
         block = 1024
@@ -460,13 +594,18 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
         dh_g = torch.mm(dg_2d, lb_g_bf16)
         if ctx.scale_g != 1.0:
             dh_g.mul_(ctx.scale_g)
+        xl_shared = None
+        if (xl_g is None or xl_u is None) and (ctx.drop_g == 0.0 or ctx.drop_u == 0.0) and (
+            ctx.needs_input_grad[4] or ctx.needs_input_grad[8]
+        ):
+            xl_shared = dequant_row_fp8_bf16(a_fp8, a_s)
         d_la_g = None
         if ctx.needs_input_grad[4]:
             if xl_g is None:
                 xl_g = (
                     dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, mask_g, ctx.drop_g)
                     if ctx.drop_g > 0.0
-                    else dequant_row_fp8_bf16(a_fp8, a_s)
+                    else xl_shared
                 )
             d_la_g = torch.mm(dh_g.t(), xl_g)
             if d_la_g.dtype != ctx.la_g_dtype:
@@ -488,7 +627,7 @@ class _FusedGateUpSwiGLU(torch.autograd.Function):
                 xl_u = (
                     dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, mask_u, ctx.drop_u)
                     if ctx.drop_u > 0.0
-                    else dequant_row_fp8_bf16(a_fp8, a_s)
+                    else xl_shared
                 )
             d_la_u = torch.mm(dh_u.t(), xl_u)
             if d_la_u.dtype != ctx.la_u_dtype:
@@ -558,6 +697,7 @@ def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
     if not FUSE_MUSE_GLIMMER or not torch.cuda.is_available():
         return 0
     fused = 0
+    eligible_mlps = []
     for module in model.modules():
         if type(module).__name__ not in ("MuseGlimmerTextMLP", "Qwen3MLP", "LigerSwiGLUMLP"):
             continue
@@ -586,13 +726,21 @@ def fuse_muse_gate_up_fp8(model: nn.Module) -> int:
         i_dim, h_dim = wg.shape
         if i_dim % 16 != 0 or h_dim % 16 != 0:
             continue
+        eligible_mlps.append((module, wg, wu, i_dim, h_dim))
+
+    n_mlps = len(eligible_mlps)
+    for idx, (module, wg, wu, i_dim, h_dim) in enumerate(eligible_mlps):
         with torch.no_grad():
-            from halo.kernels.nvfp4_bwd_sm120 import pack_weight_bwd_nvfp4  # noqa: PLC0415
+            from halo.kernels.nvfp4_bwd_sm120 import pack_weight_bwd_nvfp4, pack_weight_fwd_nvfp4  # noqa: PLC0415
 
             w_cat = torch.cat([wg.data, wu.data], dim=0)
             nvfp4_bwd = pack_weight_bwd_nvfp4(w_cat)
+            # Keep 2 edge layers on each end in exact FP8 forward for strict step-1 & loss-band parity.
+            nvfp4_fwd = pack_weight_fwd_nvfp4(w_cat) if (n_mlps >= 8 and 2 <= idx < n_mlps - 2) else None
             scale_row = (w_cat.abs().amax(dim=1).float() / 448.0).clamp_min(1e-12)
             w_gu_fp8 = (w_cat.float() / scale_row[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            if nvfp4_fwd is not None:
+                w_gu_fp8._halo_nvfp4_fwd = nvfp4_fwd
             if nvfp4_bwd is not None:
                 w_gu_fp8._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
             else:
@@ -971,10 +1119,19 @@ class _FusedQKV(torch.autograd.Function):
         h_dim = orig_shape[-1]
         x_2d = x.reshape(-1, h_dim)
 
-        a_fp8, a_s = quant_row_fp8(x_2d)
-        qkv_2d = torch._scaled_mm(
-            a_fp8, w_qkv_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, out_dtype=torch.bfloat16
-        )
+        nvfp4_fwd = getattr(w_qkv_fp8, "_halo_nvfp4_fwd", None)
+        if nvfp4_fwd is not None:
+            from halo.kernels.nvfp4_bwd_sm120 import nvfp4_fwd_mm  # noqa: PLC0415
+
+            w_fwd_q, s_fwd_q, w_inv_f = nvfp4_fwd
+            qkv_2d, out_beta = nvfp4_fwd_mm(x_2d, w_fwd_q, s_fwd_q, w_inv_f)
+            a_fp8, a_s = (None, None) if _fp8_mod.SAVE_BF16_LORA_ACT else quant_row_fp8(x_2d)
+        else:
+            a_fp8, a_s = quant_row_fp8(x_2d)
+            qkv_2d = torch._scaled_mm(
+                a_fp8, w_qkv_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, out_dtype=torch.bfloat16
+            )
+            out_beta = 1.0
 
         la_q_bf16 = la_q if la_q.dtype == torch.bfloat16 else la_q.to(torch.bfloat16)
         lb_q_bf16 = lb_q if lb_q.dtype == torch.bfloat16 else lb_q.to(torch.bfloat16)
@@ -991,13 +1148,13 @@ class _FusedQKV(torch.autograd.Function):
             xl_k, mask_k = bitpack_dropout_fwd(x_2d, drop_k) if drop_k > 0.0 else (x_2d, empty_u8)
             xl_v, mask_v = bitpack_dropout_fwd(x_2d, drop_v) if drop_v > 0.0 else (x_2d, empty_u8)
         h_q = F.linear(xl_q, la_q_bf16)
-        torch.addmm(qkv_2d[:, :q_dim], h_q, lb_q_bf16.t(), beta=1.0, alpha=scale_q, out=qkv_2d[:, :q_dim])
+        torch.addmm(qkv_2d[:, :q_dim], h_q, lb_q_bf16.t(), beta=out_beta, alpha=scale_q, out=qkv_2d[:, :q_dim])
         h_k = F.linear(xl_k, la_k_bf16)
         torch.addmm(
             qkv_2d[:, q_dim : q_dim + k_dim],
             h_k,
             lb_k_bf16.t(),
-            beta=1.0,
+            beta=out_beta,
             alpha=scale_k,
             out=qkv_2d[:, q_dim : q_dim + k_dim],
         )
@@ -1006,7 +1163,7 @@ class _FusedQKV(torch.autograd.Function):
             qkv_2d[:, q_dim + k_dim :],
             h_v,
             lb_v_bf16.t(),
-            beta=1.0,
+            beta=out_beta,
             alpha=scale_v,
             out=qkv_2d[:, q_dim + k_dim :],
         )
@@ -1069,6 +1226,12 @@ class _FusedQKV(torch.autograd.Function):
         dv_2d = dv.reshape(-1, v_dim)
         dqkv_2d = torch.cat([dq_2d, dk_2d, dv_2d], dim=-1)
 
+        xl_shared = (
+            dequant_row_fp8_bf16(a_fp8, a_s)
+            if (xl_q is None and (drop_q == 0.0 or drop_k == 0.0 or drop_v == 0.0))
+            else None
+        )
+
         def _lora_grads(dy_2d, h_2d, xl_2d, mask, drop_p, lb_bf16, scale, need_a, need_b, dt_a, dt_b):
             d_lb = None
             if need_b:
@@ -1086,7 +1249,7 @@ class _FusedQKV(torch.autograd.Function):
                     xl_2d = (
                         dequant_fp8_bitpack_masked_bf16(a_fp8, a_s, mask, drop_p)
                         if drop_p > 0.0
-                        else dequant_row_fp8_bf16(a_fp8, a_s)
+                        else xl_shared
                     )
                 d_la = torch.mm(dh.t(), xl_2d)
                 if d_la.dtype != dt_a:
@@ -1199,8 +1362,11 @@ def fuse_qwen3_qkv_fp8(model: nn.Module) -> int:
 
             w_cat = torch.cat([wq.data, wk.data, wv.data], dim=0)
             nvfp4_bwd = pack_weight_bwd_nvfp4(w_cat)
+            nvfp4_fwd = None
             scale_row = (w_cat.abs().amax(dim=1).float() / 448.0).clamp_min(1e-12)
             w_qkv_fp8 = (w_cat.float() / scale_row[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            if nvfp4_fwd is not None:
+                w_qkv_fp8._halo_nvfp4_fwd = nvfp4_fwd
             if nvfp4_bwd is not None:
                 w_qkv_fp8._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
             else:

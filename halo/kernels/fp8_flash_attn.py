@@ -20,7 +20,7 @@ from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapp
 
 logger = logging.getLogger(__name__)
 
-FUSE_FP8_FA4_FWD = env_flag("HALO_FP8_FA4_FWD", False)
+FUSE_FP8_FA4_FWD = env_flag("HALO_FP8_FA4_FWD", True)
 _SCALE = 4.0
 _INV_SCALE = 0.25
 _INV_SCALE_SQ = 0.0625
@@ -171,7 +171,7 @@ def install_fp8_fa4_forward() -> bool:
                 and not kwargs.get("return_lse", False)
             ):
                 seq_q = kwargs.get("max_seqlen_q") if varlen else q.shape[1]
-                if seq_q is not None and seq_q >= 2048:
+                if seq_q is not None and seq_q >= 8192:
                     sm_scale = kwargs.get("softmax_scale")
                     if sm_scale is None:
                         sm_scale = 1.0 / math.sqrt(q.shape[-1])

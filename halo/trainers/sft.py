@@ -147,8 +147,8 @@ class _SM120FP8LoRACallback(TrainerCallback):
             import halo.kernels.nvfp4_bwd_sm120 as _nvfp4_mod  # noqa: PLC0415
             from halo.kernels.fp8_flash_attn import install_fp8_fa4_forward  # noqa: PLC0415
 
-            # Pre-transposed per-row FP8 backward beats NVFP4 quant overhead on B200/SM100 and SM90.
-            _nvfp4_mod.FUSE_SM120_NVFP4_BWD = False
+            # Hardware-PTX 32x64 NVFP4 backward beats FP8 on SM100/SM120 with exact FP8 forward parity.
+            _nvfp4_mod.FUSE_SM100_NVFP4_FWD = False
             _fp8_mod.CACHE_FP8_TRANSPOSE = True
             free_gib_init = torch.cuda.mem_get_info()[0] / (1024**3)
             save_bf16_act = tokens <= 8192 or (tokens <= 16384 and free_gib_init >= 120.0)
@@ -178,8 +178,8 @@ class _SM120FP8LoRACallback(TrainerCallback):
         from halo.kernels.nvfp4_bwd_sm120 import nvfp4_bwd_available  # noqa: PLC0415
 
         if model_type == "qwen3":
-            fixed_overhead_gib = 5.0 + 1.8 * scale_4k
-            extra_per_layer_gib = (0.58 if save_bf16_act else 0.38) * scale_4k
+            fixed_overhead_gib = 4.5 + 1.2 * scale_4k
+            extra_per_layer_gib = (0.55 if save_bf16_act else 0.34) * scale_4k
         elif nvfp4_bwd_available():
             fixed_overhead_gib = 5.5 + 4.14 * scale_4k
             extra_per_layer_gib = 0.78 * scale_4k

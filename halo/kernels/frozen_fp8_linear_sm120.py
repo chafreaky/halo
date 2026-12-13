@@ -133,8 +133,8 @@ def transpose_fp8_contiguous(w_fp8: torch.Tensor) -> torch.Tensor:
 def dequant_row_fp8_bf16(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     m, k = q.shape
     out = torch.empty((m, k), device=q.device, dtype=torch.bfloat16)
-    block_k = 1024
-    _dequant_row_fp8_bf16_kernel[(m, triton.cdiv(k, block_k))](q, s, out, K=k, BLOCK_K=block_k, num_warps=4)
+    block_k = 2048
+    _dequant_row_fp8_bf16_kernel[(m, triton.cdiv(k, block_k))](q, s, out, K=k, BLOCK_K=block_k, num_warps=8)
     return out
 
 
@@ -203,7 +203,7 @@ def quant_row_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         num_warps = 2 if block_k <= 512 else (4 if block_k <= 2048 else 8)
         _quant_row_fp8_1pass_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=block_k, num_warps=num_warps)
     else:
-        _quant_row_fp8_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=2048, num_warps=8)
+        _quant_row_fp8_kernel[(m,)](x_2d, q, s, x_2d.stride(0), K=k, BLOCK_K=4096, num_warps=8)
     return q, s
 
 
@@ -222,7 +222,7 @@ def quant_row_fp8_scaled(x_2d: torch.Tensor, col_scale: torch.Tensor) -> tuple[t
         )
     else:
         _quant_row_fp8_scaled_kernel[(m,)](
-            x_2d, col_scale, q, s, x_2d.stride(0), K=k, BLOCK_K=2048, num_warps=8
+            x_2d, col_scale, q, s, x_2d.stride(0), K=k, BLOCK_K=4096, num_warps=8
         )
     return q, s
 
@@ -850,14 +850,23 @@ class _FrozenSingleFP8LoRALinear(torch.autograd.Function):
         else:
             xl_2d = x_2d
             drop_mask = torch.empty(0, device=x.device, dtype=torch.uint8)
-        a_fp8, a_s = _cached_quant_row_fp8(x_2d)
-        out_2d = torch._scaled_mm(
-            a_fp8, w_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, bias=bias, out_dtype=torch.bfloat16
-        )
+        nvfp4_fwd = getattr(w_fp8, "_halo_nvfp4_fwd", None)
+        if nvfp4_fwd is not None and bias is None:
+            from halo.kernels.nvfp4_bwd_sm120 import nvfp4_fwd_mm  # noqa: PLC0415
+
+            w_fwd_q, s_fwd_q, w_inv_f = nvfp4_fwd
+            out_2d, out_beta = nvfp4_fwd_mm(x_2d, w_fwd_q, s_fwd_q, w_inv_f)
+            a_fp8, a_s = (None, None) if SAVE_BF16_LORA_ACT else _cached_quant_row_fp8(x_2d)
+        else:
+            a_fp8, a_s = _cached_quant_row_fp8(x_2d)
+            out_2d = torch._scaled_mm(
+                a_fp8, w_fp8.t(), scale_a=a_s.unsqueeze(1), scale_b=scale_fwd, bias=bias, out_dtype=torch.bfloat16
+            )
+            out_beta = 1.0
         lora_a_bf16 = lora_a_w if lora_a_w.dtype == torch.bfloat16 else lora_a_w.to(torch.bfloat16)
         lora_b_bf16 = lora_b_w if lora_b_w.dtype == torch.bfloat16 else lora_b_w.to(torch.bfloat16)
         h_2d = F.linear(xl_2d, lora_a_bf16)
-        torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=1.0, alpha=scaling, out=out_2d)
+        torch.addmm(out_2d, h_2d, lora_b_bf16.t(), beta=out_beta, alpha=scaling, out=out_2d)
         if SAVE_BF16_LORA_ACT:
             # Save exact BF16 xl_2d directly when VRAM allows (eliminates backward FP8 dequant kernel & error).
             ctx.save_for_backward(xl_2d, drop_mask, h_2d, w_fp8, scale_fwd, scale_bwd, lora_a_bf16, lora_b_bf16)
@@ -1434,10 +1443,21 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         if w.data_ptr() in embed_ptrs:
-            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens and exact chunked_frozen_head_ce_bf16.
+            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens, and optionally
+            # register a separate FP8 copy in _FP8_SINGLE_META for 2x faster chunked_frozen_head_ce_fp8.
+            if out_f > 65536 and env_flag("HALO_FP8_TIED_HEAD", True):
+                with torch.no_grad():
+                    scale_scalar = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12)
+                    w_fp8 = (w.data.float() / scale_scalar).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+                    scale_fwd = scale_scalar.expand(1, out_f).contiguous()
+                    scale_bwd = scale_scalar.expand(1, in_f).contiguous()
+                    if CACHE_FP8_TRANSPOSE:
+                        w_fp8._halo_w_t_rm = transpose_fp8_contiguous(w_fp8)
+                    _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
             continue
         with torch.no_grad():
             nvfp4_bwd = None
+            nvfp4_fwd = None
             if in_f >= 1024 and out_f >= 1024 and out_f <= 65536:
                 from halo.kernels.nvfp4_bwd_sm120 import pack_weight_bwd_nvfp4  # noqa: PLC0415
 
@@ -1456,6 +1476,8 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
             w.data = w_fp8
             w._halo_single_fp8_scale_fwd = scale_fwd
             w._halo_single_fp8_scale_bwd = scale_bwd
+            if nvfp4_fwd is not None:
+                w._halo_nvfp4_fwd = nvfp4_fwd
             if nvfp4_bwd is not None:
                 w._halo_nvfp4_bwd = (*nvfp4_bwd, [None])
             elif CACHE_FP8_TRANSPOSE:
