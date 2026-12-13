@@ -1443,10 +1443,9 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         if w.data_ptr() in embed_ptrs:
-            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens, and register
-            # a separate per-row FP8 copy in _FP8_SINGLE_META for 2x faster chunked_frozen_head_ce_fp8
-            # with exact per-vocab-row scaling (eliminating per-tensor loss_mean bias).
-            if out_f > 65536 and env_flag("HALO_FP8_TIED_HEAD", True):
+            # Tied lm_head (e.g. Qwen3-4B): keep exact BF16 intact for embed_tokens and exact
+            # chunked_frozen_head_ce_bf16 (FP8 d_logits on 151k vocab biases 100-step loss_mean +0.38%).
+            if out_f > 65536 and env_flag("HALO_FP8_TIED_HEAD", False):
                 with torch.no_grad():
                     scale_row = (w.data.abs().amax(dim=1).float() / _FP8_MAX).clamp_min(1e-12)
                     w_fp8 = (w.data.float() / scale_row[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
