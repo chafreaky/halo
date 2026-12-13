@@ -103,12 +103,13 @@ finetune:
   post: ""
 
 partner:
-  used: "Modal (serverless RTX PRO 6000, B200, H200, and H100 GPUs + persistent volumes for profiling, hillclimbing, 4-GPU cross-architecture verification, and official 3x compare.py sweeps) and Hugging Face Spaces (public writeup hosted at cfkydev/halo-opt-meta-writeup)."
+  used: "Modal (~14 GPU-hours, ~$75 competition credits across 1x RTX PRO 6000, 1x B200, 1x H200, and 1x H100 serverless GPUs with persistent volumes for profiling, hillclimbing, 4-GPU cross-architecture verification, and official 3x compare.py sweeps) and Hugging Face Spaces & Datasets (public writeup at cfkydev/halo-opt-meta-writeup; scrubbed trajectories at cfkydev/halo-competition-trajectories)."
   url: ""
   video: ""
 
 final_review: true
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/cfkydev/halo-competition-trajectories"
 builds_on: []
 writeup: "https://huggingface.co/spaces/cfkydev/halo-opt-meta-writeup"
 artifacts: []

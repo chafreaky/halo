@@ -1,7 +1,11 @@
 # `opt-meta`: Muse-Glimmer-30B LoRA SFT Optimization (`2.365×` Official 3× Geo-Mean, `2.924×` @ 4k×1, 16k & 32k Unlocked)
 
-- **Branch**: `opt-meta-muse-glimmer-rtx`
 - **Track**: `opt-meta` (`sft-step-time`, reference row `muse-glimmer-30b-sft-lora-1gpu`)
+- **Model**: `meta-models/Muse-Glimmer-30B` (revision `1297fd7dfeac4598948a5d15886968435c81c2b7`)
+- **Best-use tracks**: `modal`
+- **Team lead**: `@chafreaky`
+- **Branch of the public fork that holds the final code**: `opt-meta-muse-glimmer-rtx`
+- **Writeup**: https://huggingface.co/spaces/cfkydev/halo-opt-meta-writeup
 - **Base Commit**: `d18283633f241412d888c2d9a3c3858698be38bd`
 - **Hardware**: 1× NVIDIA RTX 6000 PRO (SM120, 95 GiB), verified across B200 (SM100), H200 (SM90), and H100 (SM90)
 
@@ -40,10 +44,21 @@
 6. **VRAM-Aware Selective GC-Off & Full-Step CUDA Graph Capture** (`halo/kernels/sft_cudagraph.py`, `halo/trainers/distributed_trainer.py`, `halo/trainers/sft.py`): Disables GC on all `52/52` layers at `<=4k` tokens (scaling smoothly down to `1/52` at `32k`), and captures the entire 52-layer forward+backward pass into a CUDA Graph.
 
 ## Platforms Used
-- **Modal**: All profiling, iterative benchmarking, 4-GPU cross-architecture verification (RTX PRO 6000, B200, H200, H100), and official 3× `compare.py` sweeps ran on Modal serverless GPUs with persistent volumes.
-- **Hugging Face Spaces**: Public competition writeup hosted at `cfkydev/halo-opt-meta-writeup`.
+
+| Platform | What we used it for |
+| --- | --- |
+| **Modal** | Profiling, iterative hillclimbing, 4-GPU cross-architecture verification (RTX PRO 6000, B200, H200, H100), and official 3× paired `compare.py` sweeps (~14 GPU-hours, ~$75 competition credits on serverless GPUs with persistent volumes). |
+| **Hugging Face Spaces** | Public competition writeup hosted at `cfkydev/halo-opt-meta-writeup`. |
+| **Hugging Face Datasets** | Public scrubbed coding-agent trajectories hosted at `cfkydev/halo-competition-trajectories`. |
+
+## What it builds on
+Nothing beyond stock Halo (`d18283633f241412d888c2d9a3c3858698be38bd`), PyTorch 2.11 / cuBLASLt (`torch._scaled_mm`), Triton 3.6, `meta-models/Muse-Glimmer-30B` (rev `1297fd7d...`), and `HuggingFaceH4/ultrachat_200k` (`train_sft`, rev `8049631c...`). All custom kernels (FP8 linear/LoRA/dropout/transpose/softcap-CE, NVFP4 backward, fused Gate+Up+SwiGLU, Triton CenteredRMSNorm, and SFT CUDA Graph runner) were authored from scratch for this competition.
+
+## Limits
+Single-GPU (`world_size=1`, `gradient_accumulation_steps=1`) LoRA SFT path on SM90+ GPUs; NVFP4 backward targets SM100/SM120 and falls back cleanly to coalesced-transpose FP8 backward on SM90 (H100/H200).
 
 ## How to Reproduce
+Reference config: `scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml`
 ```bash
 # Single-point reproduce command (matches submission.yaml run.command)
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
@@ -52,3 +67,6 @@ python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora
 python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu \
     --base d18283633f241412d888c2d9a3c3858698be38bd --repeats 3
 ```
+
+## Acknowledgment
+- Rules read and accepted by: @chafreaky, 2026-12-13
