@@ -50,9 +50,14 @@
 
 ## Platforms Used
 - **Modal**: All profiling, hillclimbing, 4-GPU cross-architecture verification, and the official 3× paired `compare.py` 12-point sweep on 1× B200 ran on Modal serverless GPUs with persistent volumes.
+- **Hugging Face Spaces**: Public competition writeup hosted at `cfkydev/halo-opt-hf-writeup`.
 
 ## How to Reproduce
 ```bash
+# Single-point reproduce command (matches submission.yaml run.command)
+python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-lora-1gpu --point 4096x1
+
+# Full 3x paired reference sweep across all 1k-32k points
 python scripts/benchmarks/reference/compare.py run qwen3-4b-sft-lora-1gpu \
     --base d18283633f241412d888c2d9a3c3858698be38bd --repeats 3
 ```

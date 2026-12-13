@@ -99,6 +99,9 @@ result:
 
 optimization:
   category: "sft-step-time"
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "Canonical reference dataset for qwen3-4b-sft-lora-1gpu as defined in scripts/benchmarks/reference/rows.yaml."
   post: ""
 
 finetune:
@@ -113,7 +116,7 @@ finetune:
   post: ""
 
 partner:
-  used: "Modal (serverless B200, RTX 6000 PRO, H200, and H100 GPUs + persistent volumes for profiling, hillclimbing, 4-GPU verification, and official 3x compare.py sweeps)"
+  used: "Modal (serverless B200, RTX 6000 PRO, H200, and H100 GPUs + persistent volumes for profiling, hillclimbing, 4-GPU cross-architecture verification, and official 3x compare.py 12-point B200 sweep) and Hugging Face Spaces (public writeup hosted at cfkydev/halo-opt-hf-writeup)."
   url: ""
   video: ""
 
@@ -126,8 +129,8 @@ agents:
   - {name: "Antigravity", model: "Gemini"}
 notes: >-
   Clean 6-file modular diff shared with opt-meta, zero edits to scripts/benchmarks/reference/.
-  All 12/12 points pass every check on every repeat on 1x B200 (1.563x geo-mean, up to 3.485x at 1kx1).
-  Cross-GPU verified at 4096x1 (all PASS): B200 (1.737x), RTX 6000 PRO (1.781x; 32kx1 0.332% PASS), H200 (1.528x), H100 (1.837x).
+  All 12/12 points pass every check on every repeat on 1x B200 (1.808x geo-mean, up to 5.268x at 1kx1).
+  Cross-GPU verified at 4096x1 (all PASS): B200 (2.550x), RTX 6000 PRO (1.781x; 32kx1 0.332% PASS), H200 (1.528x), H100 (1.837x).
 limitations: >-
   Single-GPU (world_size=1, gradient_accumulation_steps=1) LoRA SFT path on SM90+ GPUs; falls back cleanly to
   standard Halo paths for multi-GPU or non-SM90 hardware.
