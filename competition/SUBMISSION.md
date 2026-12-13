@@ -62,6 +62,15 @@ python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1g
 
 Nothing beyond stock Halo (`d1828363`), PyTorch 2.11 / cuBLASLt (`torch._scaled_mm`), and Triton 3.6. All SM120 CUDA/Triton kernels (`FlashRelAttn`, TMA NVFP4/MXFP4/FP8 grouped GEMMs, fused `lm_head` CE+FP8, fused LoRA, ShortConv, Block/Message Residuals, OutputGate, L2Clip, retained-layer tape, and CUDA Graph runner) were implemented from scratch for this submission.
 
+## Platforms Used
+
+| Platform | What we used it for |
+| --- | --- |
+| **Modal** | Profiling, iterative hillclimbing, 200-step parity verification, 4-GPU cross-architecture non-regression sweeps (RTX PRO 6000, B200, H200, H100), and the official 3× paired RTX PRO 6000 `compare.py` sweep (~18 GPU-hours, ~$95 competition credits). |
+| **Hugging Face Jobs** | Official 3× paired cross-GPU `compare.py` sweep on 1× NVIDIA H200 (`3.809×` across 9/9 points) and hidden-shape stress tests (~3.5 GPU-hours). |
+| **Hugging Face Spaces** | Public competition writeup hosted at `cfkydev/halo-opt-inkling-writeup`. |
+| **Hugging Face Datasets** | Public scrubbed coding-agent trajectories hosted at `cfkydev/halo-competition-trajectories`. |
+
 ## Limits
 
 Native TMA NVFP4/MXFP4 kernels target Blackwell (SM100/SM120); Hopper (SM90) uses K-major FP8 WGMMA TMA grouped GEMM (`3.809×` official 3× H200); other GPUs fall back to portable Triton/BF16 paths. All runs were benchmarked on Modal (RTX PRO 6000) and Hugging Face Jobs (H200), with the public writeup hosted on Hugging Face Spaces (`cfkydev/halo-opt-inkling-writeup`). Only single-GPU SFT LoRA (`inkling2-mini-sft-lora-1gpu`) was benchmarked in this submission.
