@@ -1443,14 +1443,16 @@ def quantize_frozen_linears_single_fp8(model: nn.Module) -> int:
         if out_f < 1024 or in_f < 1024 or in_f % 16 != 0 or out_f % 16 != 0:
             continue
         if w.data_ptr() in embed_ptrs:
-            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens, and optionally
-            # register a separate FP8 copy in _FP8_SINGLE_META for 2x faster chunked_frozen_head_ce_fp8.
+            # Tied lm_head (e.g. Qwen3-4B): keep BF16 intact for embed_tokens, and register
+            # a separate per-row FP8 copy in _FP8_SINGLE_META for 2x faster chunked_frozen_head_ce_fp8
+            # with exact per-vocab-row scaling (eliminating per-tensor loss_mean bias).
             if out_f > 65536 and env_flag("HALO_FP8_TIED_HEAD", True):
                 with torch.no_grad():
-                    scale_scalar = (w.data.abs().amax().float() / _FP8_MAX).clamp_min(1e-12)
-                    w_fp8 = (w.data.float() / scale_scalar).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
-                    scale_fwd = scale_scalar.expand(1, out_f).contiguous()
-                    scale_bwd = scale_scalar.expand(1, in_f).contiguous()
+                    scale_row = (w.data.abs().amax(dim=1).float() / _FP8_MAX).clamp_min(1e-12)
+                    w_fp8 = (w.data.float() / scale_row[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE).contiguous()
+                    w_fp8._halo_head_per_row = True
+                    scale_fwd = scale_row.view(1, out_f).contiguous()
+                    scale_bwd = torch.ones((1, in_f), device=w.device, dtype=torch.float32)
                     if CACHE_FP8_TRANSPOSE:
                         w_fp8._halo_w_t_rm = transpose_fp8_contiguous(w_fp8)
                     _FP8_SINGLE_META[w.data_ptr()] = (w_fp8, scale_fwd, scale_bwd)
