@@ -171,7 +171,7 @@ def install_fp8_fa4_forward() -> bool:
                 and not kwargs.get("return_lse", False)
             ):
                 seq_q = kwargs.get("max_seqlen_q") if varlen else q.shape[1]
-                if seq_q is not None and seq_q >= 8192:
+                if seq_q is not None and seq_q >= 2048:
                     sm_scale = kwargs.get("softmax_scale")
                     if sm_scale is None:
                         sm_scale = 1.0 / math.sqrt(q.shape[-1])

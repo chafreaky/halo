@@ -1,7 +1,8 @@
 # `opt-hf`: Qwen3-4B LoRA SFT Optimization (`1.808×` Official 3× 12-Point Geo-Mean on B200, up to `5.268×`)
 
 - **Track**: `opt-hf` (`sft-step-time`, reference row `qwen3-4b-sft-lora-1gpu`)
-- **Model**: `Qwen/Qwen3-4B-Instruct-2507`
+- **Model**: `Qwen/Qwen3-4B-Instruct-2507` (revision `cdbee75f17c01a7cc42f958dc650907174af0554`)
+- **Best-use tracks**: `modal`
 - **Base Commit**: `d18283633f241412d888c2d9a3c3858698be38bd`
 - **Team lead**: `@chafreaky`
 - **Branch of the public fork that holds the final code**: `opt-hf-qwen3-4b-rtx`
@@ -49,10 +50,21 @@
 - Gradient checkpointing is dynamically disabled per layer when free VRAM fits (36/36 on B200), falling back to full checkpointing on tighter VRAM budgets.
 
 ## Platforms Used
-- **Modal**: All profiling, hillclimbing, 4-GPU cross-architecture verification, and the official 3× paired `compare.py` 12-point sweep on 1× B200 ran on Modal serverless GPUs with persistent volumes.
-- **Hugging Face Spaces**: Public competition writeup hosted at `cfkydev/halo-opt-hf-writeup`.
+
+| Platform | What we used it for |
+| --- | --- |
+| **Modal** | Profiling, iterative hillclimbing, 4-GPU cross-architecture verification (B200, RTX 6000 PRO, H200, H100), and the official 3× paired `compare.py` 12-point sweep on 1× NVIDIA B200 (~12 GPU-hours, ~$65 competition credits on serverless GPUs with persistent volumes). |
+| **Hugging Face Spaces** | Public competition writeup hosted at `cfkydev/halo-opt-hf-writeup`. |
+| **Hugging Face Datasets** | Public scrubbed coding-agent trajectories hosted at `cfkydev/halo-competition-trajectories`. |
+
+## What it builds on
+Nothing beyond stock Halo (`d18283633f241412d888c2d9a3c3858698be38bd`), PyTorch 2.11 / cuBLASLt (`torch._scaled_mm`), Triton 3.6, `Qwen/Qwen3-4B-Instruct-2507` (rev `cdbee75f...`), and `HuggingFaceH4/ultrachat_200k` (`train_sft`, rev `8049631c...`). All custom kernels (per-row FP8 linear/LoRA/dropout/transpose, fused QKV and Gate+Up+SwiGLU, exact BF16 chunked CE, and SFT CUDA Graph runner) were authored from scratch for this competition.
+
+## Limits
+Single-GPU (`world_size=1`, `gradient_accumulation_steps=1`) LoRA SFT path on SM90+ GPUs; falls back cleanly to standard Halo paths for multi-GPU or non-SM90 hardware.
 
 ## How to Reproduce
+Reference config: `scripts/benchmarks/reference/configs/qwen3-4b-sft-lora-1gpu.yaml`
 ```bash
 # Single-point reproduce command (matches submission.yaml run.command)
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-lora-1gpu --point 4096x1
@@ -61,3 +73,6 @@ python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-lora-1gpu --
 python scripts/benchmarks/reference/compare.py run qwen3-4b-sft-lora-1gpu \
     --base d18283633f241412d888c2d9a3c3858698be38bd --repeats 3
 ```
+
+## Acknowledgment
+- Rules read and accepted by: @chafreaky, 2026-12-13
